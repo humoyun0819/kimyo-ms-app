@@ -34,9 +34,14 @@ export default async function handler(req, res) {
     );
 
     const data = await response.json();
+
+    if (data.error) {
+      return res.status(200).json({ reply: 'Google xatosi: ' + data.error.message });
+    }
+
     const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Javob olib bo‘lmadi.';
     return res.status(200).json({ reply });
   } catch (error) {
-    return res.status(500).json({ error: 'Serverda xatolik yuz berdi' });
+    return res.status(500).json({ error: 'Serverda xatolik yuz berdi: ' + error.message });
   }
 }
