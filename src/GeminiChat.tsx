@@ -40,6 +40,31 @@ function loadList<T>(key: string, fallback: T[]): T[] {
   return fallback;
 }
 
+async function compressImageToBase64(file: File, maxDim = 1600): Promise<{ data: string; mimeType: string }> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('Rasmni o‘qib bo‘lmadi'));
+      i.src = url;
+    });
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas xatosi');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    return { data: dataUrl.split(',')[1] || '', mimeType: 'image/jpeg' };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export default function GeminiChat() {
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
@@ -54,7 +79,6 @@ export default function GeminiChat() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Admin panelga kirilganini avtomatik aniqlash (o'quvchi rejimida umuman ko'rinmaydi)
   useEffect(() => {
     const syncAdminState = () => {
       const isAdminTab = window.location.hash === '#admin';
@@ -100,11 +124,29 @@ export default function GeminiChat() {
     }
   };
 
-  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
+    // Rasmlar uchun hajm cheklovi yo'q — avtomatik siqiladi
+    if (file.type.startsWith('image/')) {
+      try {
+        const compressed = await compressImageToBase64(file);
+        setAttachedFile({
+          name: file.name,
+          mimeType: compressed.mimeType,
+          data: compressed.data,
+          isText: false
+        });
+      } catch {
+        alert('Rasmni qayta ishlashda xatolik yuz berdi.');
+      }
+      return;
+    }
+
     if (file.size > 3.5 * 1024 * 1024) {
-      alert('Fayl hajmi 3.5 MB dan oshmasligi kerak.');
+      alert('PDF va matn fayllari hajmi 3.5 MB dan oshmasligi kerak.');
       return;
     }
 
@@ -124,7 +166,6 @@ export default function GeminiChat() {
       };
       reader.readAsDataURL(file);
     }
-    e.target.value = '';
   };
 
   const sendMessage = async () => {
