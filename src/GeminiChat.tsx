@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import type { KeyboardEvent, ChangeEvent } from 'react';
+import * as XLSX from 'xlsx';
 
 interface Message {
   sender: 'user' | 'ai';
@@ -9,8 +10,10 @@ interface Message {
 interface AttachedFile {
   name: string;
   mimeType: string;
-  data: string;
-  isText: boolean;
+  data?: string;
+  fileUri?: string;
+  isText?: boolean;
+  isFileApi?: boolean;
 }
 
 const STUDENT_KEY = 'kimyo-student-chat';
@@ -24,7 +27,7 @@ const STUDENT_WELCOME: Message = {
 
 const ADMIN_WELCOME: Message = {
   sender: 'ai',
-  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Barcha buyruqlaringizni bajarishga va ko‘rsatmalaringizni doimiy eslab qolishga tayyorman.'
+  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Istalgan hajmdagi rasm, PDF, Excel, CSV yoki TXT fayllarni yuklab, buyruqlaringizni berishingiz mumkin.'
 };
 
 function loadList<T>(key: string, fallback: T[]): T[] {
@@ -58,7 +61,7 @@ async function compressImageToBase64(file: File, maxDim = 1600): Promise<{ data:
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
     return { data: dataUrl.split(',')[1] || '', mimeType: 'image/jpeg' };
   } finally {
     URL.revokeObjectURL(url);
@@ -69,6 +72,7 @@ export default function GeminiChat() {
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [adminPin, setAdminPin] = useState('');
   const [attachedFile, setAttachedFile] = useState<AttachedFile | null>(null);
 
@@ -124,14 +128,52 @@ export default function GeminiChat() {
     }
   };
 
+  const uploadViaGoogleFileApi = async (file: File, mimeType: string): Promise<AttachedFile> => {
+    const startRes = await fetch('/api/gemini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'start_upload',
+        adminPin,
+        fileName: file.name,
+        mimeType,
+        fileSize: file.size
+      })
+    });
+    const startData = await startRes.json();
+    if (!startRes.ok || !startData.uploadUrl) {
+      throw new Error(startData.error || 'Yuklash manzili olinmadi');
+    }
+
+    const uploadRes = await fetch(startData.uploadUrl, {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Offset': '0',
+        'X-Goog-Upload-Command': 'upload, finalize'
+      },
+      body: file
+    });
+    const uploaded = await uploadRes.json();
+    const fileUri = uploaded?.file?.uri;
+    if (!fileUri) throw new Error('Fayl Google serveriga yuklanmadi');
+
+    return {
+      name: file.name,
+      mimeType,
+      fileUri,
+      isFileApi: true
+    };
+  };
+
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
-    // Rasmlar uchun hajm cheklovi yo'q — avtomatik siqiladi
-    if (file.type.startsWith('image/')) {
-      try {
+    setUploading(true);
+    try {
+      // 1) Rasmlar — avtomatik siqiladi (cheklovsiz)
+      if (file.type.startsWith('image/')) {
         const compressed = await compressImageToBase64(file);
         setAttachedFile({
           name: file.name,
@@ -139,38 +181,49 @@ export default function GeminiChat() {
           data: compressed.data,
           isText: false
         });
-      } catch {
-        alert('Rasmni qayta ishlashda xatolik yuz berdi.');
+        return;
       }
-      return;
-    }
 
-    if (file.size > 3.5 * 1024 * 1024) {
-      alert('PDF va matn fayllari hajmi 3.5 MB dan oshmasligi kerak.');
-      return;
-    }
+      // 2) Excel (.xlsx, .xls) — brauzerda jadvalga aylantiriladi
+      if (/\.(xlsx|xls)$/i.test(file.name)) {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const text = wb.SheetNames.map((name) => {
+          const csv = XLSX.utils.sheet_to_csv(wb.Sheets[name]);
+          return `--- Varaq: ${name} ---\n${csv}`;
+        }).join('\n\n');
+        setAttachedFile({ name: file.name, mimeType: 'text/plain', data: text, isText: true });
+        return;
+      }
 
-    const isText = /\.(txt|csv|json|md)$/i.test(file.name) || file.type.startsWith('text/');
-    const reader = new FileReader();
+      // 3) Word (.docx, .doc) haqida ogohlantirish
+      if (/\.(docx|doc)$/i.test(file.name)) {
+        alert('Word (.docx) faylini Word dasturida "PDF" formatda saqlab yuklang — shunda ichidagi barcha jadval, formula va rasmlar 100% aniq o‘qiladi.');
+        return;
+      }
 
-    if (isText) {
-      reader.onload = () => {
-        setAttachedFile({ name: file.name, mimeType: file.type || 'text/plain', data: String(reader.result || ''), isText: true });
-      };
-      reader.readAsText(file);
-    } else {
-      reader.onload = () => {
-        const result = String(reader.result || '');
-        const base64 = result.includes(',') ? result.split(',')[1] : result;
-        setAttachedFile({ name: file.name, mimeType: file.type || 'application/octet-stream', data: base64, isText: false });
-      };
-      reader.readAsDataURL(file);
+      // 4) Matn fayllari (.txt, .csv, .json, .md)
+      const isText = /\.(txt|csv|json|md)$/i.test(file.name) || file.type.startsWith('text/');
+      if (isText && file.size <= 2.5 * 1024 * 1024) {
+        const text = await file.text();
+        setAttachedFile({ name: file.name, mimeType: 'text/plain', data: text, isText: true });
+        return;
+      }
+
+      // 5) PDF va boshqa katta fayllar — Google File API orqali cheklovsiz yuklanadi
+      const mimeType = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
+      const uploaded = await uploadViaGoogleFileApi(file, mimeType);
+      setAttachedFile(uploaded);
+    } catch (err) {
+      alert('Faylni yuklashda xatolik: ' + (err instanceof Error ? err.message : 'Noma’lum xato'));
+    } finally {
+      setUploading(false);
     }
   };
 
   const sendMessage = async () => {
     const prompt = input.trim();
-    if ((!prompt && !attachedFile) || loading) return;
+    if ((!prompt && !attachedFile) || loading || uploading) return;
 
     const userLabel = attachedFile ? `📎 ${attachedFile.name}\n${prompt}` : prompt;
     const currentFile = attachedFile;
@@ -295,9 +348,9 @@ export default function GeminiChat() {
                 {msg.text}
               </div>
             ))}
-            {loading && (
+            {(loading || uploading) && (
               <div style={{ fontSize: '13px', color: '#64748b', fontStyle: 'italic' }}>
-                {isAdmin ? 'Gemini Yordamchi bajarmoqda...' : 'AI ustoz javob yozmoqda...'}
+                {uploading ? 'Fayl yuklanmoqda...' : isAdmin ? 'Gemini Yordamchi bajarmoqda...' : 'AI ustoz javob yozmoqda...'}
               </div>
             )}
             <div ref={chatEndRef} />
@@ -305,7 +358,7 @@ export default function GeminiChat() {
 
           {isAdmin && attachedFile && (
             <div style={{ padding: '6px 12px', backgroundColor: '#eff6ff', borderTop: '1px solid #bfdbfe', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#1e40af' }}>
-              <span>📎 {attachedFile.name}</span>
+              <span>📎 {attachedFile.name} (tayyor)</span>
               <button onClick={() => setAttachedFile(null)} style={{ background: 'none', border: 'none', color: '#dc2626', cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
             </div>
           )}
@@ -313,10 +366,11 @@ export default function GeminiChat() {
           <div style={{ display: 'flex', padding: '10px', borderTop: '1px solid #e2e8f0', gap: '6px', backgroundColor: '#fff', alignItems: 'center' }}>
             {isAdmin && (
               <>
-                <input ref={fileInputRef} type="file" accept="image/*,.pdf,.txt,.csv" style={{ display: 'none' }} onChange={handleFileChange} />
+                <input ref={fileInputRef} type="file" accept="image/*,.pdf,.xlsx,.xls,.csv,.txt,.doc,.docx" style={{ display: 'none' }} onChange={handleFileChange} />
                 <button
                   onClick={() => fileInputRef.current?.click()}
-                  title="Fayl yuklash (rasm, PDF, TXT, CSV)"
+                  disabled={uploading}
+                  title="Fayl yuklash (rasm, PDF, Excel, CSV, TXT)"
                   style={{ backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '8px 10px', cursor: 'pointer', fontSize: '15px' }}
                 >
                   📎
@@ -333,8 +387,8 @@ export default function GeminiChat() {
             />
             <button
               onClick={sendMessage}
-              disabled={loading}
-              style={{ backgroundColor: headerBg, color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 12px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '14px' }}
+              disabled={loading || uploading}
+              style={{ backgroundColor: headerBg, color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 12px', cursor: loading || uploading ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '14px' }}
             >
               Yuborish
             </button>
