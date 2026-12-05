@@ -32,6 +32,32 @@ function normalizeDbQuestion(q) {
   };
 }
 
+function buildContents(history, userParts) {
+  const contents = [];
+  if (Array.isArray(history)) {
+    const recent = history.slice(-200);
+    const firstUserIdx = recent.findIndex((m) => m.sender === 'user');
+    const validHistory = firstUserIdx >= 0 ? recent.slice(firstUserIdx) : [];
+
+    for (const m of validHistory) {
+      if (!m || !m.text) continue;
+      const role = m.sender === 'user' ? 'user' : 'model';
+      if (contents.length > 0 && contents[contents.length - 1].role === role) {
+        contents[contents.length - 1].parts[0].text += '\n' + m.text;
+      } else {
+        contents.push({ role, parts: [{ text: String(m.text) }] });
+      }
+    }
+  }
+
+  if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+    contents[contents.length - 1].parts.push(...userParts);
+  } else {
+    contents.push({ role: 'user', parts: userParts });
+  }
+  return contents;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Faqat POST so‘rov qabul qilinadi' });
@@ -43,7 +69,11 @@ export default async function handler(req, res) {
 
   if (!apiKey) return res.status(500).json({ error: 'GEMINI_API_KEY topilmadi' });
 
-  const { prompt = '', history = [], adminPin = '', action = '', file = null } = req.body || {};
+  const { prompt = '', history = [], memory = [], adminPin = '', file = null } = req.body || {};
+
+  if (!prompt && !file) {
+    return res.status(400).json({ error: 'Savol yoki fayl kiritilmadi' });
+  }
 
   const sbHeaders = (pin) => ({
     apikey: sbKey,
@@ -60,22 +90,8 @@ export default async function handler(req, res) {
       body: JSON.stringify({ p_pin: pin })
     });
     if (!r.ok) return false;
-    const data = await r.json();
-    return data === true;
+    return (await r.json()) === true;
   };
-
-  if (action === 'verify_pin') {
-    try {
-      const ok = await checkPin(adminPin);
-      return res.status(200).json({ ok });
-    } catch (e) {
-      return res.status(500).json({ ok: false, error: e.message });
-    }
-  }
-
-  if (!prompt && !file) {
-    return res.status(400).json({ error: 'Savol yoki fayl kiritilmadi' });
-  }
 
   const isAdmin = adminPin ? await checkPin(adminPin) : false;
 
@@ -89,12 +105,10 @@ export default async function handler(req, res) {
     userParts.push({ inline_data: { mime_type: file.mimeType, data: file.data } });
   }
 
-  const historyText = Array.isArray(history) && history.length
-    ? '\n\nOldingi suhbat:\n' + history.slice(-6).map((m) => `${m.sender === 'user' ? 'Foydalanuvchi' : 'AI'}: ${m.text}`).join('\n')
-    : '';
+  const contents = buildContents(history, userParts);
 
   try {
-    // ================= ODDIY O'QUVCHI REJIMI =================
+    // ================= 1. O'QUVCHI REJIMI: AI USTOZ =================
     if (!isAdmin) {
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
@@ -104,10 +118,10 @@ export default async function handler(req, res) {
           body: JSON.stringify({
             system_instruction: {
               parts: [{
-                text: `Sen "KIMYO MS" platformasining sun'iy intellektli kimyo ustozisan. O'quvchilarga o'zbek tilida, sodda, tushunarli va aniq javob ber. Masalalarni imkon qadar proporsiya va diagonal usulida tushuntir.${historyText}`
+                text: `Sen "KIMYO MS" platformasining sun'iy intellektli kimyo ustozisan. O'quvchilarga o'zbek tilida, sodda, tushunarli va aniq javob ber. Hisoblash masalalarini imkon qadar proporsiya va diagonal (krest) usulida tushuntir.`
               }]
             },
-            contents: [{ parts: userParts }]
+            contents
           })
         }
       );
@@ -117,15 +131,22 @@ export default async function handler(req, res) {
       return res.status(200).json({ reply });
     }
 
-    // ================= AI ADMINISTRATOR REJIMI =================
-    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining AI ADMINISTRATORISAN. Sen Supabase (questions jadvali) orqali savollarni qo'shish, qidirish, tahrirlash, o'chirish, hammasini tozalash va statistika ko'rish vakolatiga egasan.
+    // ================= 2. ADMIN REJIMI: GEMINI YORDAMCHI =================
+    const memoryBlock = Array.isArray(memory) && memory.length
+      ? `\n\nADMINNING DOIMIY XOTIRADAGI KO'RSATMALARI (har doim amal qil):\n${memory.map((m, i) => `${i + 1}. ${m}`).join('\n')}`
+      : '';
+
+    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining bosh boshqaruvchisi — "Gemini Yordamchi"san. Senda Supabase bazasini (questions jadvali) to'liq boshqarish huquqi bor va sen faqat admin (Humoyun ustoz) ko'rsatmalari bilan ishlaysan.
+Oldingi barcha suhbatlar, topilgan ID lar va doimiy xotiradagi qoidalarni to'liq eslab qol.${memoryBlock}
+
 FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
 {
-  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "clear_all" | "update_question" | "get_stats",
-  "reply": "Adminga o'zbek tilida tushunarli javob",
+  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "delete_by_filter" | "clear_all" | "update_question" | "get_stats" | "save_memory",
+  "reply": "Adminga o'zbek tilida samimiy va aniq javob",
+  "remember": "Agar admin biror qoida yoki ma'lumotni doimiy eslab qolishni aytsa, shu yerga qisqa qilib yoz (aks holda bo'sh qoldir)",
   "questions": [
     {
-      "savol": "Savol matni (formulalar oddiy matnda: H2SO4, Fe3+, SO4^2-, ->)",
+      "savol": "Savol matni (formulalar: H2SO4, Fe3+, SO4^2-, ->)",
       "savol_formati": "yopiq | moslashtirish | ochiq | yozma",
       "variant_a": "", "variant_b": "", "variant_c": "", "variant_d": "", "variant_e": "", "variant_f": "",
       "togri_javob": "yopiqda A-D; moslashtirishda B,D,C; ochiqda qisqa javob; yozmada bo'sh",
@@ -139,17 +160,21 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
   ],
   "search_term": "qidirilayotgan so'z",
   "ids": ["o'chiriladigan savol ID lari"],
+  "filter": { "bolim": "", "mavzu": "", "qiyinlik": "", "savol_formati": "" },
   "update_id": "tahrirlanadigan savol ID si",
   "update_fields": {}
 }
 
 Qoidalar:
-- Agar admin barcha savollarni o'chirishni / bazani tozalashni so'rasa ("hammasini o'chir", "bazani tozala"): action="clear_all" qil.
-- Agar admin fayl (rasm, PDF, matn) yuklab yoki matn yozib savol qo'shishni so'rasa: action="add_questions" qil va barcha savollarni "questions" massiviga to'g'ri to'ldir.
-- Agar admin savol qidirishni so'rasa: action="search_questions", search_term="kalit so'z".
-- Agar admin oldingi suhbatda ko'rsatilgan aniq ID li savolni o'chirishni so'rasa: action="delete_questions", ids=["o'sha_id"]. Agar ID hali noma'lum bo'lsa, avval action="search_questions" qilib topib ko'rsat.
-- Agar admin bazadagi savollar soni/statistikasini so'rasa: action="get_stats".
-- Oddiy suhbat yoki kimyo savoli bo'lsa: action="chat".${historyText}`;
+- Admin "hammasini o'chir" / "bazani tozala" desa: action="clear_all".
+- Admin ma'lum bo'lim, mavzu, format yoki qiyinlikdagi savollarni o'chirishni desa: action="delete_by_filter", filter={...}.
+- Admin fayl yuklab yoki matn yozib savol qo'shishni desa: action="add_questions".
+- Admin qidirishni desa: action="search_questions".
+- Admin aniq ID li savollarni o'chirishni desa: action="delete_questions".
+- Admin tahrirlashni desa: action="update_question".
+- Admin statistika so'rasa: action="get_stats".
+- Admin "eslab qol..." desa: action="save_memory" va "remember" maydonini to'ldir.
+- Boshqa barcha suhbatlarda: action="chat".`;
 
     const aiRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
@@ -158,7 +183,7 @@ Qoidalar:
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           system_instruction: { parts: [{ text: adminSystemPrompt }] },
-          contents: [{ parts: userParts }],
+          contents,
           generationConfig: { responseMimeType: 'application/json' }
         })
       }
@@ -177,18 +202,34 @@ Qoidalar:
     }
 
     let reply = cmd.reply || '';
-    let dbChanged = false;
+    const newMemory = typeof cmd.remember === 'string' && cmd.remember.trim() ? cmd.remember.trim() : '';
 
     if (cmd.action === 'clear_all') {
       const r = await fetch(`${sbUrl}/rest/v1/questions?id=not.is.null`, {
         method: 'DELETE',
         headers: { ...sbHeaders(adminPin), Prefer: 'return=minimal' }
       });
-      if (r.ok) {
-        dbChanged = true;
-        reply += `\n\n🗑️ Bazadagi barcha savollar to‘liq o‘chirildi! (Sahifani yangilang)`;
+      reply += r.ok
+        ? `\n\n🗑️ Bazadagi barcha savollar to‘liq o‘chirildi! (Sahifani yangilang)`
+        : `\n\n❌ Xatolik: ${await r.text()}`;
+    } else if (cmd.action === 'delete_by_filter' && cmd.filter) {
+      const params = [];
+      for (const [k, v] of Object.entries(cmd.filter)) {
+        if (v) params.push(`${encodeURIComponent(k)}=eq.${encodeURIComponent(String(v))}`);
+      }
+      if (!params.length) {
+        reply += `\n\n❌ O‘chirish uchun bo‘lim, mavzu yoki format ko‘rsatilmadi.`;
       } else {
-        reply += `\n\n❌ Bazani tozalashda xatolik: ${await r.text()}`;
+        const r = await fetch(`${sbUrl}/rest/v1/questions?${params.join('&')}`, {
+          method: 'DELETE',
+          headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' }
+        });
+        if (r.ok) {
+          const d = await r.json();
+          reply += `\n\n🗑️ Filtr bo‘yicha ${d.length} ta savol o‘chirildi! (Sahifani yangilang)`;
+        } else {
+          reply += `\n\n❌ Xatolik: ${await r.text()}`;
+        }
       }
     } else if (cmd.action === 'add_questions' && Array.isArray(cmd.questions) && cmd.questions.length > 0) {
       const rows = cmd.questions.map(normalizeDbQuestion).filter((q) => q.savol);
@@ -197,13 +238,11 @@ Qoidalar:
         headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' },
         body: JSON.stringify(rows)
       });
-      if (!r.ok) {
-        const errText = await r.text();
-        reply += `\n\n❌ Bazaga qo‘shishda xatolik: ${errText}`;
-      } else {
+      if (r.ok) {
         const inserted = await r.json();
-        dbChanged = true;
-        reply += `\n\n✅ ${inserted.length} ta savol Supabase bazasiga muvaffaqiyatli qo‘shildi! (Sahifani yangilasangiz ko‘rinadi)`;
+        reply += `\n\n✅ ${inserted.length} ta savol bazaga qo‘shildi! (Sahifani yangilang)`;
+      } else {
+        reply += `\n\n❌ Bazaga qo‘shishda xatolik: ${await r.text()}`;
       }
     } else if (cmd.action === 'search_questions') {
       const r = await fetch(`${sbUrl}/rest/v1/rpc/search_questions`, {
@@ -211,7 +250,7 @@ Qoidalar:
         headers: sbHeaders(adminPin),
         body: JSON.stringify({
           p_bolim: null, p_mavzu: null, p_turi: null, p_qiyinlik: null, p_format: null,
-          p_term: cmd.search_term || null, p_limit: 10, p_offset: 0
+          p_term: cmd.search_term || null, p_limit: 15, p_offset: 0
         })
       });
       const rows = r.ok ? await r.json() : [];
@@ -230,27 +269,20 @@ Qoidalar:
           method: 'DELETE',
           headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' }
         });
-        if (r.ok) {
-          const d = await r.json();
-          if (d.length > 0) deleted++;
-        }
+        if (r.ok && (await r.json()).length > 0) deleted++;
       }
-      dbChanged = deleted > 0;
       reply += deleted > 0
         ? `\n\n🗑️ ${deleted} ta savol bazadan o‘chirildi! (Sahifani yangilang)`
-        : `\n\n❌ Ko‘rsatilgan ID bo‘yicha savol topilmadi yoki o‘chirilmadi.`;
+        : `\n\n❌ Ko‘rsatilgan ID bo‘yicha savol topilmadi.`;
     } else if (cmd.action === 'update_question' && cmd.update_id && cmd.update_fields) {
       const r = await fetch(`${sbUrl}/rest/v1/questions?id=eq.${encodeURIComponent(String(cmd.update_id))}`, {
         method: 'PATCH',
         headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' },
         body: JSON.stringify(cmd.update_fields)
       });
-      if (r.ok) {
-        dbChanged = true;
-        reply += `\n\n✏️ [ID: ${cmd.update_id}] savol yangilandi!`;
-      } else {
-        reply += `\n\n❌ Yangilashda xatolik: ${await r.text()}`;
-      }
+      reply += r.ok
+        ? `\n\n✏️ [ID: ${cmd.update_id}] savol yangilandi!`
+        : `\n\n❌ Yangilashda xatolik: ${await r.text()}`;
     } else if (cmd.action === 'get_stats') {
       const r = await fetch(`${sbUrl}/rest/v1/rpc/question_stats`, {
         method: 'POST',
@@ -263,7 +295,11 @@ Qoidalar:
       reply += `\n\n📊 Bazada jami: ${total} ta savol (shundan ${ms} tasi Milliy Sertifikat).`;
     }
 
-    return res.status(200).json({ reply, dbChanged });
+    if (newMemory) {
+      reply += `\n\n🧠 Doimiy xotiraga saqlandi: "${newMemory}"`;
+    }
+
+    return res.status(200).json({ reply, newMemory });
   } catch (error) {
     return res.status(500).json({ error: 'Serverda xatolik: ' + error.message });
   }
