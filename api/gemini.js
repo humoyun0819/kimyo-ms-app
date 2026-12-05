@@ -1,4 +1,4 @@
-const SECTIONS = ['Umumiy kimyo', 'Anorganik kimyo', 'Organik kimyo', 'Kimyoviy masalalar'];
+const SECTIONS = ['Umumiy kimyo', 'Anorganik kimyo', 'Organik kimyo', 'Kimyoviy masalalar', 'Kimyo kitoblaridan testlar', 'Cho‘kmalar va tuzlar rangi', 'Moddalar nomi'];
 const TYPES = ['Nazariy savol', 'Reaksiya tenglamasi', 'Hisoblash masalasi'];
 const LEVELS = ['Oson', 'O‘rta', 'DTM / Murakkab'];
 const FORMATS = ['yopiq', 'moslashtirish', 'ochiq', 'yozma'];
@@ -193,7 +193,7 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
       "rasm_url": "",
       "variant_a": "", "variant_b": "", "variant_c": "", "variant_d": "", "variant_e": "", "variant_f": "",
       "togri_javob": "yopiqda A-D; moslashtirishda B,D,C; ochiqda qisqa javob; yozmada bo'sh",
-      "bolim": "Umumiy kimyo | Anorganik kimyo | Organik kimyo | Kimyoviy masalalar",
+      "bolim": "Umumiy kimyo | Anorganik kimyo | Organik kimyo | Kimyoviy masalalar | Kimyo kitoblaridan testlar | Cho‘kmalar va tuzlar rangi | Moddalar nomi",
       "mavzu": "Mavzu nomi",
       "turi": "Nazariy savol | Reaksiya tenglamasi | Hisoblash masalasi",
       "qiyinlik": "Oson | O‘rta | DTM / Murakkab",
