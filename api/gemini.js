@@ -64,7 +64,6 @@ export default async function handler(req, res) {
     return data === true;
   };
 
-  // 1) Admin PIN ni tekshirish
   if (action === 'verify_pin') {
     try {
       const ok = await checkPin(adminPin);
@@ -80,7 +79,6 @@ export default async function handler(req, res) {
 
   const isAdmin = adminPin ? await checkPin(adminPin) : false;
 
-  // Foydalanuvchi qismini yig'ish (matn + fayl)
   const userParts = [];
   let textPrompt = prompt;
   if (file && file.isText && file.data) {
@@ -120,10 +118,10 @@ export default async function handler(req, res) {
     }
 
     // ================= AI ADMINISTRATOR REJIMI =================
-    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining AI ADMINISTRATORISAN. Sen Supabase (questions jadvali) orqali savollarni qo'shish, qidirish, tahrirlash, o'chirish va statistika ko'rish vakolatiga egasan.
+    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining AI ADMINISTRATORISAN. Sen Supabase (questions jadvali) orqali savollarni qo'shish, qidirish, tahrirlash, o'chirish, hammasini tozalash va statistika ko'rish vakolatiga egasan.
 FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
 {
-  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "update_question" | "get_stats",
+  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "clear_all" | "update_question" | "get_stats",
   "reply": "Adminga o'zbek tilida tushunarli javob",
   "questions": [
     {
@@ -146,8 +144,9 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
 }
 
 Qoidalar:
+- Agar admin barcha savollarni o'chirishni / bazani tozalashni so'rasa ("hammasini o'chir", "bazani tozala"): action="clear_all" qil.
 - Agar admin fayl (rasm, PDF, matn) yuklab yoki matn yozib savol qo'shishni so'rasa: action="add_questions" qil va barcha savollarni "questions" massiviga to'g'ri to'ldir.
-- Agar admin savol qidirishni yoki o'chirishdan oldin ko'rishni so'rasa: action="search_questions", search_term="kalit so'z".
+- Agar admin savol qidirishni so'rasa: action="search_questions", search_term="kalit so'z".
 - Agar admin oldingi suhbatda ko'rsatilgan aniq ID li savolni o'chirishni so'rasa: action="delete_questions", ids=["o'sha_id"]. Agar ID hali noma'lum bo'lsa, avval action="search_questions" qilib topib ko'rsat.
 - Agar admin bazadagi savollar soni/statistikasini so'rasa: action="get_stats".
 - Oddiy suhbat yoki kimyo savoli bo'lsa: action="chat".${historyText}`;
@@ -180,7 +179,18 @@ Qoidalar:
     let reply = cmd.reply || '';
     let dbChanged = false;
 
-    if (cmd.action === 'add_questions' && Array.isArray(cmd.questions) && cmd.questions.length > 0) {
+    if (cmd.action === 'clear_all') {
+      const r = await fetch(`${sbUrl}/rest/v1/questions?id=not.is.null`, {
+        method: 'DELETE',
+        headers: { ...sbHeaders(adminPin), Prefer: 'return=minimal' }
+      });
+      if (r.ok) {
+        dbChanged = true;
+        reply += `\n\n🗑️ Bazadagi barcha savollar to‘liq o‘chirildi! (Sahifani yangilang)`;
+      } else {
+        reply += `\n\n❌ Bazani tozalashda xatolik: ${await r.text()}`;
+      }
+    } else if (cmd.action === 'add_questions' && Array.isArray(cmd.questions) && cmd.questions.length > 0) {
       const rows = cmd.questions.map(normalizeDbQuestion).filter((q) => q.savol);
       const r = await fetch(`${sbUrl}/rest/v1/questions`, {
         method: 'POST',
