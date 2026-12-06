@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import type { KeyboardEvent, ChangeEvent } from 'react';
+import type { KeyboardEvent, ChangeEvent, ClipboardEvent } from 'react';
 import * as XLSX from 'xlsx';
 
 interface Message {
@@ -9,6 +9,7 @@ interface Message {
 
 interface AttachedFile {
   name: string;
+  size: number;
   mimeType: string;
   data?: string;
   fileUri?: string;
@@ -19,6 +20,8 @@ interface AttachedFile {
 const STUDENT_KEY = 'kimyo-student-chat';
 const ADMIN_KEY = 'kimyo-admin-chat';
 const MEMORY_KEY = 'kimyo-admin-memory';
+const INLINE_LIMIT = 3 * 1024 * 1024; // 3 MB gacha to'g'ridan-to'g'ri yuboriladi
+const TEXT_INLINE_LIMIT = 2.5 * 1024 * 1024;
 
 const STUDENT_WELCOME: Message = {
   sender: 'ai',
@@ -27,7 +30,7 @@ const STUDENT_WELCOME: Message = {
 
 const ADMIN_WELCOME: Message = {
   sender: 'ai',
-  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Istalgan hajmdagi rasm, PDF, Excel, CSV yoki TXT fayllarni yuklab, buyruqlaringizni berishingiz mumkin.'
+  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Word (.docx), PDF, Excel, rasm, CSV yoki istalgan boshqa fayllarni yuklab, buyruqlaringizni berishingiz mumkin.'
 };
 
 function loadList<T>(key: string, fallback: T[]): T[] {
@@ -41,6 +44,50 @@ function loadList<T>(key: string, fallback: T[]): T[] {
     // ignore
   }
   return fallback;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function guessMimeType(file: File): string {
+  if (file.type) return file.type;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  const map: Record<string, string> = {
+    pdf: 'application/pdf',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    m4a: 'audio/mp4',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    md: 'text/markdown',
+    json: 'application/json',
+    html: 'text/html',
+    xml: 'application/xml',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      resolve(res.includes(',') ? res.split(',')[1] : res);
+    };
+    reader.onerror = () => reject(new Error('Faylni o‘qib bo‘lmadi'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 async function compressImageToBase64(file: File, maxDim = 1600): Promise<{ data: string; mimeType: string }> {
@@ -66,6 +113,131 @@ async function compressImageToBase64(file: File, maxDim = 1600): Promise<{ data:
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+async function unzipEntry(file: File, targetPath: string): Promise<Uint8Array | null> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return null;
+
+  const entryCount = view.getUint16(eocd + 10, true);
+  let pos = view.getUint32(eocd + 16, true);
+  const decoder = new TextDecoder('utf-8');
+
+  for (let i = 0; i < entryCount && pos + 46 <= bytes.length; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) break;
+    const method = view.getUint16(pos + 10, true);
+    const compSize = view.getUint32(pos + 20, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOffset = view.getUint32(pos + 42, true);
+    const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+
+    if (name === targetPath) {
+      if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) return null;
+      const lhNameLen = view.getUint16(localOffset + 26, true);
+      const lhExtraLen = view.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
+      const slice = bytes.slice(dataStart, dataStart + compSize);
+      if (method === 0) return slice;
+      if (method === 8) {
+        const ds = new DecompressionStream('deflate-raw');
+        const writer = ds.writable.getWriter();
+        writer.write(slice);
+        writer.close();
+        return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+      }
+      return null;
+    }
+
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+function readWordParagraph(pEl: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Element) => {
+    for (const child of Array.from(node.children)) {
+      const tag = child.localName;
+      if (tag === 'r') {
+        const rPr = Array.from(child.children).find((c) => c.localName === 'rPr');
+        const va = rPr ? Array.from(rPr.children).find((c) => c.localName === 'vertAlign') : null;
+        const val = va?.getAttribute('w:val') || va?.getAttribute('val') || '';
+        let runText = '';
+        for (const rc of Array.from(child.children)) {
+          if (rc.localName === 't') runText += rc.textContent || '';
+          else if (rc.localName === 'tab') runText += '\t';
+          else if (rc.localName === 'br' || rc.localName === 'cr') runText += '\n';
+        }
+        if (val === 'superscript' && /^[+\-−\d]+$/.test(runText.trim())) {
+          parts.push(`^{${runText.trim()}}`);
+        } else {
+          parts.push(runText);
+        }
+      } else if (tag === 'hyperlink' || tag === 'ins' || tag === 'smartTag' || tag === 'sdt' || tag === 'sdtContent') {
+        walk(child);
+      }
+    }
+  };
+  walk(pEl);
+  return parts.join('');
+}
+
+async function extractDocxText(file: File): Promise<string> {
+  const xmlBytes = await unzipEntry(file, 'word/document.xml');
+  if (!xmlBytes) throw new Error('Word (.docx) fayli ichidan matn topilmadi.');
+  const xml = new TextDecoder('utf-8').decode(xmlBytes);
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const body = Array.from(doc.getElementsByTagName('*')).find((el) => el.localName === 'body');
+  if (!body) throw new Error('Word hujjatini o‘qib bo‘lmadi.');
+
+  const lines: string[] = [];
+  for (const el of Array.from(body.children)) {
+    if (el.localName === 'p') {
+      const txt = readWordParagraph(el).trimEnd();
+      if (txt.trim()) lines.push(txt);
+    } else if (el.localName === 'tbl') {
+      const rows: string[][] = [];
+      for (const tr of Array.from(el.children).filter((c) => c.localName === 'tr')) {
+        const cells = Array.from(tr.children)
+          .filter((c) => c.localName === 'tc')
+          .map((tc) =>
+            Array.from(tc.children)
+              .filter((c) => c.localName === 'p')
+              .map((p) => readWordParagraph(p).trim())
+              .filter(Boolean)
+              .join(' ')
+              .replace(/\|/g, '/')
+          );
+        if (cells.length) rows.push(cells);
+      }
+      if (rows.length) {
+        const cols = Math.max(...rows.map((r) => r.length));
+        const pad = (r: string[]) => Array.from({ length: cols }, (_, i) => r[i] || '').join(' | ');
+        lines.push('');
+        lines.push(`| ${pad(rows[0])} |`);
+        lines.push(`| ${Array.from({ length: cols }, () => '---').join(' | ')} |`);
+        for (let r = 1; r < rows.length; r++) {
+          lines.push(`| ${pad(rows[r])} |`);
+        }
+        lines.push('');
+      }
+    }
+  }
+  const result = lines.join('\n').trim();
+  if (!result) throw new Error('Word hujjati bo‘sh yoki faqat rasmlardan iborat (rasmli hujjatni PDF qilib yuklang).');
+  return result;
 }
 
 export default function GeminiChat() {
@@ -128,19 +300,21 @@ export default function GeminiChat() {
     }
   };
 
-  const uploadViaGoogleFileApi = async (file: File, mimeType: string): Promise<AttachedFile> => {
+  const uploadViaGoogleFileApi = async (blob: Blob, name: string, mimeType: string): Promise<AttachedFile> => {
     const startRes = await fetch('/api/gemini', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'start_upload',
         adminPin,
-        fileName: file.name,
+        fileName: name,
         mimeType,
-        fileSize: file.size
+        fileSize: blob.size
       })
     });
-    const startData = await startRes.json();
+    const startText = await startRes.text();
+    let startData: { uploadUrl?: string; error?: string } = {};
+    try { startData = JSON.parse(startText); } catch { throw new Error(`Server xatosi (${startRes.status}): ${startText.slice(0, 140)}`); }
     if (!startRes.ok || !startData.uploadUrl) {
       throw new Error(startData.error || 'Yuklash manzili olinmadi');
     }
@@ -151,32 +325,46 @@ export default function GeminiChat() {
         'X-Goog-Upload-Offset': '0',
         'X-Goog-Upload-Command': 'upload, finalize'
       },
-      body: file
+      body: blob
     });
-    const uploaded = await uploadRes.json();
+    const uploadedText = await uploadRes.text();
+    let uploaded: { file?: { uri?: string }; error?: { message?: string } } = {};
+    try { uploaded = JSON.parse(uploadedText); } catch { /* ignore */ }
     const fileUri = uploaded?.file?.uri;
-    if (!fileUri) throw new Error('Fayl Google serveriga yuklanmadi');
+    if (!uploadRes.ok || !fileUri) {
+      throw new Error(uploaded?.error?.message || `Google yuklash xatosi (${uploadRes.status})`);
+    }
 
     return {
-      name: file.name,
+      name,
+      size: blob.size,
       mimeType,
       fileUri,
       isFileApi: true
     };
   };
 
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const attachTextContent = async (name: string, text: string) => {
+    const textBytes = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    if (textBytes.size <= TEXT_INLINE_LIMIT) {
+      setAttachedFile({ name, size: textBytes.size, mimeType: 'text/plain', data: text, isText: true });
+    } else {
+      const uploaded = await uploadViaGoogleFileApi(textBytes, `${name}.txt`, 'text/plain');
+      setAttachedFile({ ...uploaded, name });
+    }
+  };
 
+  const processFile = async (file: File) => {
     setUploading(true);
     try {
-      // 1) Rasmlar — avtomatik siqiladi (cheklovsiz)
-      if (file.type.startsWith('image/')) {
+      const lower = file.name.toLowerCase();
+
+      // 1) Rasmlar — avtomatik siqiladi (istalgan hajm)
+      if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(lower)) {
         const compressed = await compressImageToBase64(file);
         setAttachedFile({
           name: file.name,
+          size: file.size,
           mimeType: compressed.mimeType,
           data: compressed.data,
           isText: false
@@ -184,48 +372,90 @@ export default function GeminiChat() {
         return;
       }
 
-      // 2) Excel (.xlsx, .xls) — brauzerda jadvalga aylantiriladi
-      if (/\.(xlsx|xls)$/i.test(file.name)) {
+      // 2) Word (.docx) — matn va jadvallari bilan to'g'ridan-to'g'ri o'qiladi
+      if (lower.endsWith('.docx')) {
+        const text = await extractDocxText(file);
+        await attachTextContent(file.name, text);
+        return;
+      }
+
+      // 3) Eski Word (.doc) formati
+      if (lower.endsWith('.doc')) {
+        throw new Error('Eski .doc formatini Word dasturida .docx yoki .pdf qilib saqlab yuklang.');
+      }
+
+      // 4) Excel (.xlsx, .xls, .ods) — barcha varaqlar o'qiladi
+      if (/\.(xlsx|xls|ods)$/i.test(lower)) {
         const buf = await file.arrayBuffer();
         const wb = XLSX.read(buf, { type: 'array' });
         const text = wb.SheetNames.map((name) => {
           const csv = XLSX.utils.sheet_to_csv(wb.Sheets[name]);
           return `--- Varaq: ${name} ---\n${csv}`;
         }).join('\n\n');
-        setAttachedFile({ name: file.name, mimeType: 'text/plain', data: text, isText: true });
+        await attachTextContent(file.name, text);
         return;
       }
 
-      // 3) Word (.docx, .doc) haqida ogohlantirish
-      if (/\.(docx|doc)$/i.test(file.name)) {
-        alert('Word (.docx) faylini Word dasturida "PDF" formatda saqlab yuklang — shunda ichidagi barcha jadval, formula va rasmlar 100% aniq o‘qiladi.');
-        return;
-      }
-
-      // 4) Matn fayllari (.txt, .csv, .json, .md)
-      const isText = /\.(txt|csv|json|md)$/i.test(file.name) || file.type.startsWith('text/');
-      if (isText && file.size <= 2.5 * 1024 * 1024) {
+      // 5) Matn va kod fayllari (.txt, .csv, .json, .md, .html, .xml va h.k.)
+      const isText =
+        /\.(txt|csv|tsv|json|md|html?|xml|sql|js|ts|tsx|jsx|css|py|tex|log)$/i.test(lower) ||
+        file.type.startsWith('text/');
+      if (isText) {
         const text = await file.text();
-        setAttachedFile({ name: file.name, mimeType: 'text/plain', data: text, isText: true });
+        await attachTextContent(file.name, text);
         return;
       }
 
-      // 5) PDF va boshqa katta fayllar — Google File API orqali cheklovsiz yuklanadi
-      const mimeType = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
-      const uploaded = await uploadViaGoogleFileApi(file, mimeType);
+      // 6) PDF, audio, video va boshqa fayllar:
+      // 3 MB gacha — to'g'ridan-to'g'ri base64 (CORS xatosiz, eng tezkor usul)
+      const mimeType = guessMimeType(file);
+      if (file.size <= INLINE_LIMIT) {
+        const base64 = await blobToBase64(file);
+        setAttachedFile({
+          name: file.name,
+          size: file.size,
+          mimeType,
+          data: base64,
+          isText: false
+        });
+        return;
+      }
+
+      // 3 MB dan katta fayllar — Google File API orqali yuklanadi
+      const uploaded = await uploadViaGoogleFileApi(file, file.name, mimeType);
       setAttachedFile(uploaded);
     } catch (err) {
-      alert('Faylni yuklashda xatolik: ' + (err instanceof Error ? err.message : 'Noma’lum xato'));
+      const msg = err instanceof Error ? err.message : 'Noma’lum xato';
+      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ Faylni yuklashda xatolik: ${msg}` }]);
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processFile(file);
+  };
+
+  const handlePaste = async (e: ClipboardEvent<HTMLInputElement>) => {
+    if (!isAdmin) return;
+    const item = Array.from(e.clipboardData?.items || []).find((it) => it.kind === 'file');
+    if (!item) return;
+    const file = item.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    await processFile(file);
   };
 
   const sendMessage = async () => {
     const prompt = input.trim();
     if ((!prompt && !attachedFile) || loading || uploading) return;
 
-    const userLabel = attachedFile ? `📎 ${attachedFile.name}\n${prompt}` : prompt;
+    const userLabel = attachedFile
+      ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})${prompt ? '\n' + prompt : ''}`
+      : prompt;
     const currentFile = attachedFile;
     const historySnapshot = messages.slice(-200);
 
@@ -247,17 +477,22 @@ export default function GeminiChat() {
         })
       });
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { reply?: string; error?: string; newMemory?: string } = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Server xatosi (${res.status}): ${rawText.slice(0, 160)}`);
+      }
+
       if (isAdmin && data.newMemory) {
-        setMemory((prev) => (prev.includes(data.newMemory) ? prev : [...prev, data.newMemory]));
+        setMemory((prev) => (prev.includes(data.newMemory!) ? prev : [...prev, data.newMemory!]));
       }
       const replyText = data.reply || data.error || 'Xatolik yuz berdi.';
       setMessages((prev) => [...prev, { sender: 'ai', text: replyText }]);
-    } catch {
-      setMessages((prev) => [
-        ...prev,
-        { sender: 'ai', text: 'Server bilan bog‘lanishda xatolik yuz berdi. Internetni tekshiring.' }
-      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Server bilan bog‘lanishda xatolik yuz berdi.';
+      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ ${msg}` }]);
     } finally {
       setLoading(false);
     }
@@ -350,15 +585,17 @@ export default function GeminiChat() {
             ))}
             {(loading || uploading) && (
               <div style={{ fontSize: '13px', color: '#64748b', fontStyle: 'italic' }}>
-                {uploading ? 'Fayl yuklanmoqda...' : isAdmin ? 'Gemini Yordamchi bajarmoqda...' : 'AI ustoz javob yozmoqda...'}
+                {uploading ? 'Fayl tayyorlanmoqda...' : isAdmin ? 'Gemini Yordamchi bajarmoqda...' : 'AI ustoz javob yozmoqda...'}
               </div>
             )}
             <div ref={chatEndRef} />
           </div>
 
           {isAdmin && attachedFile && (
-            <div style={{ padding: '6px 12px', backgroundColor: '#eff6ff', borderTop: '1px solid #bfdbfe', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#1e40af' }}>
-              <span>📎 {attachedFile.name} (tayyor)</span>
+            <div style={{ padding: '6px 12px', backgroundColor: '#eff6ff', borderTop: '1px solid #bfdbfe', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#1e40af', gap: '8px' }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                📎 {attachedFile.name} ({formatSize(attachedFile.size)} — tayyor)
+              </span>
               <button onClick={() => setAttachedFile(null)} style={{ background: 'none', border: 'none', color: '#dc2626', cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
             </div>
           )}
@@ -366,11 +603,12 @@ export default function GeminiChat() {
           <div style={{ display: 'flex', padding: '10px', borderTop: '1px solid #e2e8f0', gap: '6px', backgroundColor: '#fff', alignItems: 'center' }}>
             {isAdmin && (
               <>
-                <input ref={fileInputRef} type="file" accept="image/*,.pdf,.xlsx,.xls,.csv,.txt,.doc,.docx" style={{ display: 'none' }} onChange={handleFileChange} />
+                <input ref={fileInputRef} type="file" style={{ display: 'none' }} onChange={handleFileChange} />
                 <button
+                  type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={uploading}
-                  title="Fayl yuklash (rasm, PDF, Excel, CSV, TXT)"
+                  title="Fayl yuklash (Word .docx, PDF, Excel, rasm, CSV, TXT va boshqalar)"
                   style={{ backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '8px 10px', cursor: 'pointer', fontSize: '15px' }}
                 >
                   📎
@@ -382,10 +620,12 @@ export default function GeminiChat() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
               placeholder={isAdmin ? 'Buyruq yozing...' : 'Savolingizni yozing...'}
               style={{ flex: 1, padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '14px', color: '#0f172a', outline: 'none' }}
             />
             <button
+              type="button"
               onClick={sendMessage}
               disabled={loading || uploading}
               style={{ backgroundColor: headerBg, color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 12px', cursor: loading || uploading ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '14px' }}
@@ -397,6 +637,7 @@ export default function GeminiChat() {
       )}
 
       <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
         style={{
           backgroundColor: headerBg,
