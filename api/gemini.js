@@ -109,7 +109,17 @@ export default async function handler(req, res) {
     try { body = JSON.parse(body); } catch { body = {}; }
   }
 
-  const { action = '', prompt = '', history = [], memory = [], adminPin = '', file = null, fileName = '', mimeType = '', fileSize = 0 } = body;
+  const {
+    action = '',
+    prompt = '',
+    history = [],
+    memory = [],
+    adminPin = '',
+    file = null,
+    fileName = '',
+    mimeType = '',
+    storagePath = ''
+  } = body;
 
   const sbHeaders = (pin) => ({
     apikey: sbKey,
@@ -131,10 +141,27 @@ export default async function handler(req, res) {
 
   const isAdmin = adminPin ? await checkPin(adminPin) : false;
 
-  // Katta fayllarni (3 MB+) Google File API orqali yuklash uchun URL olish
-  if (action === 'start_upload') {
+  // Katta faylni Supabase vaqtinchalik omboridan olib, server orqali (CORS xatosiz) Google AI ga uzatish
+  if (action === 'transfer_to_google') {
     if (!isAdmin) return res.status(403).json({ error: 'Faqat admin ruxsatiga ega' });
+    if (!sbUrl || !sbKey) return res.status(500).json({ error: 'Supabase sozlamalari topilmadi' });
+    if (!/^tmp_[a-zA-Z0-9_.-]+$/.test(storagePath)) {
+      return res.status(400).json({ error: 'Fayl manzili noto‘g‘ri' });
+    }
+
+    const storageUrl = `${sbUrl}/storage/v1/object/ai-uploads/${storagePath}`;
+    const authHeaders = { apikey: sbKey, Authorization: `Bearer ${sbKey}` };
+
     try {
+      const dlRes = await fetch(storageUrl, { headers: authHeaders });
+      if (!dlRes.ok) {
+        const errText = await dlRes.text();
+        return res.status(500).json({ error: 'Supabase’dan faylni olib bo‘lmadi: ' + errText });
+      }
+
+      const fileBuf = Buffer.from(await dlRes.arrayBuffer());
+      const mt = mimeType || dlRes.headers.get('content-type') || 'application/octet-stream';
+
       const startRes = await fetch(
         `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`,
         {
@@ -142,243 +169,6 @@ export default async function handler(req, res) {
           headers: {
             'X-Goog-Upload-Protocol': 'resumable',
             'X-Goog-Upload-Command': 'start',
-            'X-Goog-Upload-Header-Content-Length': String(fileSize || 0),
-            'X-Goog-Upload-Header-Content-Type': mimeType || 'application/octet-stream',
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ file: { display_name: fileName || 'file' } })
-        }
-      );
-      const uploadUrl = startRes.headers.get('x-goog-upload-url');
-      if (!uploadUrl) {
-        const errText = await startRes.text();
-        return res.status(500).json({ error: 'Google yuklash manzili olinmadi: ' + errText });
-      }
-      return res.status(200).json({ uploadUrl });
-    } catch (e) {
-      return res.status(500).json({ error: 'Yuklashni boshlashda xatolik: ' + e.message });
-    }
-  }
-
-  if (!prompt && !file) {
-    return res.status(400).json({ error: 'Savol yoki fayl kiritilmadi' });
-  }
-
-  try {
-    const userParts = [];
-    let textPrompt = prompt;
-    let uploadedImageDataUrl = null;
-
-    if (file) {
-      if (file.isFileApi && file.fileUri) {
-        await waitForFileActive(file.fileUri, apiKey);
-        userParts.push({ file_data: { mime_type: file.mimeType || 'application/pdf', file_uri: file.fileUri } });
-      } else if (file.isText && file.data) {
-        textPrompt += `\n\n[YUKLANGAN FAYL: ${file.name}]\n${file.data}`;
-      } else if (!file.isText && file.data) {
-        const mt = file.mimeType || 'application/octet-stream';
-        userParts.push({ inline_data: { mime_type: mt, data: file.data } });
-        if (mt.startsWith('image/')) {
-          uploadedImageDataUrl = `data:${mt};base64,${file.data}`;
-        }
-      }
-      if (!textPrompt.trim()) {
-        textPrompt = `Yuklangan "${file.name || 'fayl'}" faylini tahlil qil va ichida nechta savol yoki qanday ma’lumot borligini qisqacha bildir.`;
-      }
-    }
-    if (textPrompt) userParts.push({ text: textPrompt });
-
-    const contents = buildContents(history, userParts);
-
-    // ================= 1. O'QUVCHI REJIMI: AI USTOZ =================
-    if (!isAdmin) {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: {
-              parts: [{
-                text: `Sen "KIMYO MS" platformasining sun'iy intellektli kimyo ustozisan. O'quvchilarga o'zbek tilida, sodda, tushunarli va aniq javob ber. Hisoblash masalalarini imkon qadar proporsiya va diagonal (krest) usulida tushuntir.`
-              }]
-            },
-            contents
-          })
-        }
-      );
-      const data = await response.json();
-      if (data.error) return res.status(200).json({ reply: 'Google xatosi: ' + data.error.message });
-      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Javob olib bo‘lmadi.';
-      return res.status(200).json({ reply });
-    }
-
-    // ================= 2. ADMIN REJIMI: GEMINI YORDAMCHI =================
-    const memoryBlock = Array.isArray(memory) && memory.length
-      ? `\n\nADMINNING DOIMIY XOTIRADAGI KO'RSATMALARI (har doim amal qil):\n${memory.map((m, i) => `${i + 1}. ${m}`).join('\n')}`
-      : '';
-
-    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining bosh boshqaruvchisi — "Gemini Yordamchi"san. Senda Supabase bazasini (questions jadvali) to'liq boshqarish huquqi bor va sen faqat admin (Humoyun ustoz) ko'rsatmalari bilan ishlaysan.
-Admin senga 📎 tugmasi orqali Word (.docx), PDF, Excel, rasm, CSV, TXT va boshqa fayllarni to'g'ridan-to'g'ri yuklay oladi.
-Oldingi barcha suhbatlar, topilgan ID lar va doimiy xotiradagi qoidalarni to'liq eslab qol.${memoryBlock}
-
-MUHIM FORMATLASH QOIDALARI:
-- Fayl (Word, PDF, rasm, Excel) ichida JADVAL bo'lsa, uni aynan Markdown jadval ko'rinishida (| Ustun1 | Ustun2 |\n|---|---|\n| qiymat | qiymat |) saqlab yoz!
-- Kimyoviy formulalarni oddiy matnda to'g'ri yoz: H2SO4, Fe3+, SO4^2-, MgSO4*7H2O, ->, <=>, ->[t°, kat].
-- Agar admin rasm yuklab, o'sha rasmni savolga rasm sifatida biriktirishni so'rasa, "rasm_url": "USE_UPLOADED_IMAGE" deb yoz.
-
-FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
-{
-  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "delete_by_filter" | "clear_all" | "update_question" | "get_stats" | "save_memory",
-  "reply": "Adminga o'zbek tilida samimiy va aniq javob",
-  "remember": "Agar admin biror qoida yoki ma'lumotni doimiy eslab qolishni aytsa, shu yerga qisqa qilib yoz",
-  "questions": [
-    {
-      "savol": "Savol matni (jadval bo'lsa Markdown jadval bilan)",
-      "savol_formati": "yopiq | moslashtirish | ochiq | yozma",
-      "rasm_url": "",
-      "variant_a": "", "variant_b": "", "variant_c": "", "variant_d": "", "variant_e": "", "variant_f": "",
-      "togri_javob": "yopiqda A-D; moslashtirishda B,D,C; ochiqda qisqa javob; yozmada bo'sh",
-      "bolim": "Umumiy kimyo | Anorganik kimyo | Organik kimyo | Kimyoviy masalalar | Kimyo kitoblaridan testlar | Cho‘kmalar va tuzlar rangi | Moddalar nomi",
-      "mavzu": "Mavzu nomi",
-      "turi": "Nazariy savol | Reaksiya tenglamasi | Hisoblash masalasi",
-      "qiyinlik": "Oson | O‘rta | DTM / Murakkab",
-      "izoh": "Nazariy izoh yoki yechim",
-      "is_national_certificate": false
-    }
-  ],
-  "search_term": "qidirilayotgan so'z",
-  "ids": ["o'chiriladigan savol ID lari"],
-  "filter": { "bolim": "", "mavzu": "", "qiyinlik": "", "savol_formati": "" },
-  "update_id": "tahrirlanadigan savol ID si",
-  "update_fields": {}
-}`;
-
-    const aiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: adminSystemPrompt }] },
-          contents,
-          generationConfig: { responseMimeType: 'application/json' }
-        })
-      }
-    );
-
-    const aiData = await aiRes.json();
-    if (aiData.error) return res.status(200).json({ reply: 'Google xatosi: ' + aiData.error.message });
-
-    const rawText = aiData?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    let cmd;
-    try {
-      const m = rawText.match(/\{[\s\S]*\}/);
-      cmd = JSON.parse(m ? m[0] : rawText);
-    } catch {
-      return res.status(200).json({ reply: rawText });
-    }
-
-    let reply = cmd.reply || '';
-    const newMemory = typeof cmd.remember === 'string' && cmd.remember.trim() ? cmd.remember.trim() : '';
-
-    if (cmd.action === 'clear_all') {
-      const r = await fetch(`${sbUrl}/rest/v1/questions?id=not.is.null`, {
-        method: 'DELETE',
-        headers: { ...sbHeaders(adminPin), Prefer: 'return=minimal' }
-      });
-      reply += r.ok
-        ? `\n\n🗑️ Bazadagi barcha savollar to‘liq o‘chirildi! (Sahifani yangilang)`
-        : `\n\n❌ Xatolik: ${await r.text()}`;
-    } else if (cmd.action === 'delete_by_filter' && cmd.filter) {
-      const params = [];
-      for (const [k, v] of Object.entries(cmd.filter)) {
-        if (v) params.push(`${encodeURIComponent(k)}=eq.${encodeURIComponent(String(v))}`);
-      }
-      if (!params.length) {
-        reply += `\n\n❌ O‘chirish uchun bo‘lim, mavzu yoki format ko‘rsatilmadi.`;
-      } else {
-        const r = await fetch(`${sbUrl}/rest/v1/questions?${params.join('&')}`, {
-          method: 'DELETE',
-          headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' }
-        });
-        if (r.ok) {
-          const d = await r.json();
-          reply += `\n\n🗑️ Filtr bo‘yicha ${d.length} ta savol o‘chirildi! (Sahifani yangilang)`;
-        } else {
-          reply += `\n\n❌ Xatolik: ${await r.text()}`;
-        }
-      }
-    } else if (cmd.action === 'add_questions' && Array.isArray(cmd.questions) && cmd.questions.length > 0) {
-      const rows = cmd.questions.map((q) => normalizeDbQuestion(q, uploadedImageDataUrl)).filter((q) => q.savol);
-      const r = await fetch(`${sbUrl}/rest/v1/questions`, {
-        method: 'POST',
-        headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' },
-        body: JSON.stringify(rows)
-      });
-      if (r.ok) {
-        const inserted = await r.json();
-        reply += `\n\n✅ ${inserted.length} ta savol bazaga qo‘shildi! (Sahifani yangilang)`;
-      } else {
-        reply += `\n\n❌ Bazaga qo‘shishda xatolik: ${await r.text()}`;
-      }
-    } else if (cmd.action === 'search_questions') {
-      const r = await fetch(`${sbUrl}/rest/v1/rpc/search_questions`, {
-        method: 'POST',
-        headers: sbHeaders(adminPin),
-        body: JSON.stringify({
-          p_bolim: null, p_mavzu: null, p_turi: null, p_qiyinlik: null, p_format: null,
-          p_term: cmd.search_term || null, p_limit: 15, p_offset: 0
-        })
-      });
-      const rows = r.ok ? await r.json() : [];
-      if (!rows.length) {
-        reply += `\n\n🔎 "${cmd.search_term || ''}" bo‘yicha savol topilmadi.`;
-      } else {
-        const listText = rows
-          .map((q, i) => `${i + 1}. [ID: ${q.id}] (${q.bolim} / ${q.savol_formati}) ${String(q.savol).slice(0, 90)}...`)
-          .join('\n');
-        reply += `\n\n🔎 Topilgan savollar (${rows[0]?.total_count || rows.length} tadan ${rows.length} tasi):\n${listText}`;
-      }
-    } else if (cmd.action === 'delete_questions' && Array.isArray(cmd.ids) && cmd.ids.length > 0) {
-      let deleted = 0;
-      for (const id of cmd.ids) {
-        const r = await fetch(`${sbUrl}/rest/v1/questions?id=eq.${encodeURIComponent(String(id))}`, {
-          method: 'DELETE',
-          headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' }
-        });
-        if (r.ok && (await r.json()).length > 0) deleted++;
-      }
-      reply += deleted > 0
-        ? `\n\n🗑️ ${deleted} ta savol bazadan o‘chirildi! (Sahifani yangilang)`
-        : `\n\n❌ Ko‘rsatilgan ID bo‘yicha savol topilmadi.`;
-    } else if (cmd.action === 'update_question' && cmd.update_id && cmd.update_fields) {
-      const r = await fetch(`${sbUrl}/rest/v1/questions?id=eq.${encodeURIComponent(String(cmd.update_id))}`, {
-        method: 'PATCH',
-        headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' },
-        body: JSON.stringify(cmd.update_fields)
-      });
-      reply += r.ok
-        ? `\n\n✏️ [ID: ${cmd.update_id}] savol yangilandi!`
-        : `\n\n❌ Yangilashda xatolik: ${await r.text()}`;
-    } else if (cmd.action === 'get_stats') {
-      const r = await fetch(`${sbUrl}/rest/v1/rpc/question_stats`, {
-        method: 'POST',
-        headers: sbHeaders(adminPin),
-        body: JSON.stringify({})
-      });
-      const stats = r.ok ? await r.json() : [];
-      const total = stats.reduce((s, x) => s + Number(x.n || 0), 0);
-      const ms = stats.reduce((s, x) => s + Number(x.n_ms || 0), 0);
-      reply += `\n\n📊 Bazada jami: ${total} ta savol (shundan ${ms} tasi Milliy Sertifikat).`;
-    }
-
-    if (newMemory) {
-      reply += `\n\n🧠 Doimiy xotiraga saqlandi: "${newMemory}"`;
-    }
-
-    return res.status(200).json({ reply, newMemory });
-  } catch (error) {
-    return res.status(500).json({ error: 'Serverda xatolik: ' + error.message });
-  }
-}
+            'X-Goog-Upload-Header-Content-Length': String(fileBuf.byteLength),
+            'X-Goog-Upload-Header-Content-Type': mt,
+            'Content-Type
