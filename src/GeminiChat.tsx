@@ -17,6 +17,10 @@ interface AttachedFile {
   isFileApi?: boolean;
 }
 
+const ENV = ((import.meta as unknown as { env?: Record<string, string> }).env) || {};
+const SB_URL = String(ENV.VITE_SUPABASE_URL ?? '').trim().replace(/\/$/, '');
+const SB_KEY = String(ENV.VITE_SUPABASE_ANON_KEY ?? '').trim();
+
 const STUDENT_KEY = 'kimyo-student-chat';
 const ADMIN_KEY = 'kimyo-admin-chat';
 const MEMORY_KEY = 'kimyo-admin-memory';
@@ -244,7 +248,7 @@ export default function GeminiChat() {
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState('');
   const [adminPin, setAdminPin] = useState('');
   const [attachedFile, setAttachedFile] = useState<AttachedFile | null>(null);
 
@@ -271,6 +275,7 @@ export default function GeminiChat() {
   }, []);
 
   const isAdmin = Boolean(adminPin);
+  const uploading = Boolean(uploadStatus);
   const messages = isAdmin ? adminMsgs : studentMsgs;
   const setMessages = isAdmin ? setAdminMsgs : setStudentMsgs;
 
@@ -300,46 +305,59 @@ export default function GeminiChat() {
     }
   };
 
-  const uploadViaGoogleFileApi = async (blob: Blob, name: string, mimeType: string): Promise<AttachedFile> => {
-    const startRes = await fetch('/api/gemini', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'start_upload',
-        adminPin,
-        fileName: name,
-        mimeType,
-        fileSize: blob.size
-      })
-    });
-    const startText = await startRes.text();
-    let startData: { uploadUrl?: string; error?: string } = {};
-    try { startData = JSON.parse(startText); } catch { throw new Error(`Server xatosi (${startRes.status}): ${startText.slice(0, 140)}`); }
-    if (!startRes.ok || !startData.uploadUrl) {
-      throw new Error(startData.error || 'Yuklash manzili olinmadi');
+  const uploadLargeViaSupabase = async (blob: Blob, name: string, mimeType: string): Promise<AttachedFile> => {
+    if (!SB_URL || !SB_KEY) {
+      throw new Error('Katta fayllarni (3 MB+) yuklash uchun Supabase ulangan bo‘lishi kerak.');
     }
 
-    const uploadRes = await fetch(startData.uploadUrl, {
+    const ext = (name.split('.').pop() || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'bin';
+    const storagePath = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+
+    setUploadStatus(`Fayl yuklanmoqda (${formatSize(blob.size)})...`);
+    const sbRes = await fetch(`${SB_URL}/storage/v1/object/ai-uploads/${storagePath}`, {
       method: 'POST',
       headers: {
-        'X-Goog-Upload-Offset': '0',
-        'X-Goog-Upload-Command': 'upload, finalize'
+        apikey: SB_KEY,
+        Authorization: `Bearer ${SB_KEY}`,
+        'Content-Type': mimeType || 'application/octet-stream',
+        'x-upsert': 'true'
       },
       body: blob
     });
-    const uploadedText = await uploadRes.text();
-    let uploaded: { file?: { uri?: string }; error?: { message?: string } } = {};
-    try { uploaded = JSON.parse(uploadedText); } catch { /* ignore */ }
-    const fileUri = uploaded?.file?.uri;
-    if (!uploadRes.ok || !fileUri) {
-      throw new Error(uploaded?.error?.message || `Google yuklash xatosi (${uploadRes.status})`);
+
+    if (!sbRes.ok) {
+      const errText = await sbRes.text();
+      if (/bucket not found|not found/i.test(errText)) {
+        throw new Error('Supabase’da "ai-uploads" ombori topilmadi — SQL Editor’da avvalgi buyruqni ishga tushiring.');
+      }
+      throw new Error(`Ombor xatosi (${sbRes.status}): ${errText.slice(0, 140)}`);
+    }
+
+    setUploadStatus('Fayl Google AI ga o‘tkazilmoqda...');
+    const trRes = await fetch('/api/gemini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'transfer_to_google',
+        adminPin,
+        storagePath,
+        fileName: name,
+        mimeType
+      })
+    });
+
+    const trText = await trRes.text();
+    let trData: { fileUri?: string; mimeType?: string; error?: string } = {};
+    try { trData = JSON.parse(trText); } catch { throw new Error(`Server xatosi (${trRes.status}): ${trText.slice(0, 140)}`); }
+    if (!trRes.ok || !trData.fileUri) {
+      throw new Error(trData.error || 'Faylni Google AI ga o‘tkazib bo‘lmadi.');
     }
 
     return {
       name,
       size: blob.size,
-      mimeType,
-      fileUri,
+      mimeType: trData.mimeType || mimeType,
+      fileUri: trData.fileUri,
       isFileApi: true
     };
   };
@@ -349,13 +367,13 @@ export default function GeminiChat() {
     if (textBytes.size <= TEXT_INLINE_LIMIT) {
       setAttachedFile({ name, size: textBytes.size, mimeType: 'text/plain', data: text, isText: true });
     } else {
-      const uploaded = await uploadViaGoogleFileApi(textBytes, `${name}.txt`, 'text/plain');
+      const uploaded = await uploadLargeViaSupabase(textBytes, `${name}.txt`, 'text/plain');
       setAttachedFile({ ...uploaded, name });
     }
   };
 
   const processFile = async (file: File) => {
-    setUploading(true);
+    setUploadStatus('Fayl tayyorlanmoqda...');
     try {
       const lower = file.name.toLowerCase();
 
@@ -421,239 +439,9 @@ export default function GeminiChat() {
         return;
       }
 
-      // 3 MB dan katta fayllar — Google File API orqali yuklanadi
-      const uploaded = await uploadViaGoogleFileApi(file, file.name, mimeType);
+      // 3 MB dan katta fayllar — Supabase Storage → server → Google File API (CORS muammosiz)
+      const uploaded = await uploadLargeViaSupabase(file, file.name, mimeType);
       setAttachedFile(uploaded);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Noma’lum xato';
-      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ Faylni yuklashda xatolik: ${msg}` }]);
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    await processFile(file);
-  };
-
-  const handlePaste = async (e: ClipboardEvent<HTMLInputElement>) => {
-    if (!isAdmin) return;
-    const item = Array.from(e.clipboardData?.items || []).find((it) => it.kind === 'file');
-    if (!item) return;
-    const file = item.getAsFile();
-    if (!file) return;
-    e.preventDefault();
-    await processFile(file);
-  };
-
-  const sendMessage = async () => {
-    const prompt = input.trim();
-    if ((!prompt && !attachedFile) || loading || uploading) return;
-
-    const userLabel = attachedFile
-      ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})${prompt ? '\n' + prompt : ''}`
-      : prompt;
-    const currentFile = attachedFile;
-    const historySnapshot = messages.slice(-200);
-
-    setMessages((prev) => [...prev, { sender: 'user', text: userLabel }]);
-    setInput('');
-    setAttachedFile(null);
-    setLoading(true);
-
-    try {
-      const res = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt,
-          history: historySnapshot,
-          memory: isAdmin ? memory : [],
-          adminPin: isAdmin ? adminPin : '',
-          file: isAdmin ? currentFile : null
-        })
-      });
-
-      const rawText = await res.text();
-      let data: { reply?: string; error?: string; newMemory?: string } = {};
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(`Server xatosi (${res.status}): ${rawText.slice(0, 160)}`);
-      }
-
-      if (isAdmin && data.newMemory) {
-        setMemory((prev) => (prev.includes(data.newMemory!) ? prev : [...prev, data.newMemory!]));
-      }
-      const replyText = data.reply || data.error || 'Xatolik yuz berdi.';
-      setMessages((prev) => [...prev, { sender: 'ai', text: replyText }]);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Server bilan bog‘lanishda xatolik yuz berdi.';
-      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ ${msg}` }]);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') sendMessage();
-  };
-
-  const headerBg = isAdmin ? '#059669' : '#1976d2';
-
-  return (
-    <div style={{ position: 'fixed', bottom: '20px', right: '20px', zIndex: 9999, fontFamily: 'Arial, sans-serif' }}>
-      {isOpen && (
-        <div
-          style={{
-            width: '380px',
-            maxWidth: '92vw',
-            height: '530px',
-            backgroundColor: '#ffffff',
-            borderRadius: '14px',
-            boxShadow: '0 8px 28px rgba(0,0,0,0.24)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            marginBottom: '12px',
-            border: '1px solid #e0e0e0'
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: headerBg,
-              color: '#ffffff',
-              padding: '12px 14px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              fontWeight: 'bold',
-              fontSize: '15px'
-            }}
-          >
-            <span>{isAdmin ? `✨ Gemini Yordamchi (${memory.length}🧠)` : '🧪 KIMYO MS — AI Ustoz'}</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <button
-                onClick={clearHistory}
-                title="Suhbatni tozalash (doimiy xotira saqlanib qoladi)"
-                style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: '#ffffff', borderRadius: '6px', padding: '4px 7px', fontSize: '12px', cursor: 'pointer' }}
-              >
-                🗑️
-              </button>
-              <button
-                onClick={() => setIsOpen(false)}
-                style={{ background: 'none', border: 'none', color: '#ffffff', fontSize: '18px', cursor: 'pointer' }}
-              >
-                ✕
-              </button>
-            </div>
-          </div>
-
-          <div
-            style={{
-              flex: 1,
-              padding: '12px',
-              overflowY: 'auto',
-              backgroundColor: '#f8fafc',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px'
-            }}
-          >
-            {messages.map((msg, idx) => (
-              <div
-                key={idx}
-                style={{
-                  alignSelf: msg.sender === 'user' ? 'flex-end' : 'flex-start',
-                  backgroundColor: msg.sender === 'user' ? headerBg : '#ffffff',
-                  color: msg.sender === 'user' ? '#ffffff' : '#1e293b',
-                  padding: '10px 12px',
-                  borderRadius: '12px',
-                  maxWidth: '88%',
-                  fontSize: '14px',
-                  lineHeight: '1.45',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
-                }}
-              >
-                {msg.text}
-              </div>
-            ))}
-            {(loading || uploading) && (
-              <div style={{ fontSize: '13px', color: '#64748b', fontStyle: 'italic' }}>
-                {uploading ? 'Fayl tayyorlanmoqda...' : isAdmin ? 'Gemini Yordamchi bajarmoqda...' : 'AI ustoz javob yozmoqda...'}
-              </div>
-            )}
-            <div ref={chatEndRef} />
-          </div>
-
-          {isAdmin && attachedFile && (
-            <div style={{ padding: '6px 12px', backgroundColor: '#eff6ff', borderTop: '1px solid #bfdbfe', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#1e40af', gap: '8px' }}>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                📎 {attachedFile.name} ({formatSize(attachedFile.size)} — tayyor)
-              </span>
-              <button onClick={() => setAttachedFile(null)} style={{ background: 'none', border: 'none', color: '#dc2626', cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
-            </div>
-          )}
-
-          <div style={{ display: 'flex', padding: '10px', borderTop: '1px solid #e2e8f0', gap: '6px', backgroundColor: '#fff', alignItems: 'center' }}>
-            {isAdmin && (
-              <>
-                <input ref={fileInputRef} type="file" style={{ display: 'none' }} onChange={handleFileChange} />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={uploading}
-                  title="Fayl yuklash (Word .docx, PDF, Excel, rasm, CSV, TXT va boshqalar)"
-                  style={{ backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '8px 10px', cursor: 'pointer', fontSize: '15px' }}
-                >
-                  📎
-                </button>
-              </>
-            )}
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              placeholder={isAdmin ? 'Buyruq yozing...' : 'Savolingizni yozing...'}
-              style={{ flex: 1, padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '14px', color: '#0f172a', outline: 'none' }}
-            />
-            <button
-              type="button"
-              onClick={sendMessage}
-              disabled={loading || uploading}
-              style={{ backgroundColor: headerBg, color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 12px', cursor: loading || uploading ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '14px' }}
-            >
-              Yuborish
-            </button>
-          </div>
-        </div>
-      )}
-
-      <button
-        type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        style={{
-          backgroundColor: headerBg,
-          color: '#ffffff',
-          border: 'none',
-          borderRadius: '50px',
-          padding: '12px 20px',
-          fontSize: '15px',
-          fontWeight: 'bold',
-          cursor: 'pointer',
-          boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-          float: 'right'
-        }}
-      >
-        {isOpen ? 'Yopish' : isAdmin ? '✨ Gemini Yordamchi' : '🧪 AI Ustoz'}
-      </button>
-    </div>
-  );
-}
+      set
