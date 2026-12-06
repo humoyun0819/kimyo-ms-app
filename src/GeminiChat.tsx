@@ -444,4 +444,340 @@ export default function GeminiChat() {
       setAttachedFile(uploaded);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Noma’lum xato';
-      set
+      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ Fayl xatosi: ${msg}` }]);
+      setAttachedFile(null);
+    } finally {
+      setUploadStatus('');
+    }
+  };
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) void processFile(file);
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (!isAdmin || uploading || loading) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void processFile(file);
+          return;
+        }
+      }
+    }
+  };
+
+  const sendMessage = async () => {
+    const text = input.trim();
+    if ((!text && !attachedFile) || loading || uploading) return;
+
+    const currentFile = attachedFile;
+    const displayMsg = currentFile
+      ? `${text ? `${text}\n` : ''}📎 ${currentFile.name} (${formatSize(currentFile.size)})`
+      : text;
+
+    const historyToSend = messages.slice(-50);
+    setMessages((prev) => [...prev, { sender: 'user', text: displayMsg }]);
+    setInput('');
+    setAttachedFile(null);
+    setLoading(true);
+
+    try {
+      const res = await fetch('/api/gemini', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: text,
+          history: historyToSend,
+          memory: isAdmin ? memory : [],
+          adminPin,
+          file: currentFile
+        })
+      });
+
+      const raw = await res.text();
+      let data: { reply?: string; newMemory?: string; error?: string } = {};
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error(`Server xatosi (${res.status}): ${raw.slice(0, 200)}`);
+      }
+
+      if (!res.ok) {
+        throw new Error(data.error || `Server xatosi (${res.status})`);
+      }
+
+      if (data.newMemory && isAdmin) {
+        const mem = data.newMemory;
+        setMemory((prev) => (prev.includes(mem) ? prev : [...prev, mem]));
+      }
+
+      setMessages((prev) => [...prev, { sender: 'ai', text: data.reply || 'Javob olib bo‘lmadi.' }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Noma’lum xato';
+      setMessages((prev) => [...prev, { sender: 'ai', text: `❌ ${msg}` }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendMessage();
+    }
+  };
+
+  if (!isOpen) {
+    return (
+      <button
+        onClick={() => setIsOpen(true)}
+        style={{
+          position: 'fixed',
+          bottom: 20,
+          right: 20,
+          zIndex: 1000,
+          background: '#059669',
+          color: '#fff',
+          border: 'none',
+          borderRadius: 999,
+          padding: '12px 18px',
+          fontWeight: 600,
+          fontSize: 14,
+          cursor: 'pointer',
+          boxShadow: '0 6px 20px rgba(5,150,105,0.35)'
+        }}
+      >
+        ✨ {isAdmin ? 'Gemini Yordamchi' : 'AI Kimyo Ustoz'}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        bottom: 20,
+        right: 20,
+        zIndex: 1000,
+        width: 'min(400px, calc(100vw - 24px))',
+        height: 'min(580px, calc(100vh - 40px))',
+        background: '#f8fafc',
+        borderRadius: 16,
+        boxShadow: '0 12px 36px rgba(0,0,0,0.2)',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        border: '1px solid #e2e8f0'
+      }}
+    >
+      <div
+        style={{
+          background: '#059669',
+          color: '#fff',
+          padding: '12px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8
+        }}
+      >
+        <div style={{ fontWeight: 700, fontSize: 15 }}>
+          ✨ {isAdmin ? `Gemini Yordamchi (${memory.length} 🧠)` : 'AI Kimyo Ustoz'}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            onClick={clearHistory}
+            title="Suhbatni tozalash"
+            style={{
+              background: 'rgba(255,255,255,0.18)',
+              color: '#fff',
+              border: 'none',
+              borderRadius: 8,
+              padding: '4px 8px',
+              cursor: 'pointer',
+              fontSize: 14
+            }}
+          >
+            🗑️
+          </button>
+          <button
+            onClick={() => setIsOpen(false)}
+            title="Yopish"
+            style={{
+              background: 'transparent',
+              color: '#fff',
+              border: 'none',
+              fontSize: 20,
+              lineHeight: 1,
+              cursor: 'pointer',
+              padding: '0 4px'
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div
+        style={{
+          flex: 1,
+          overflowY: 'auto',
+          padding: 12,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10
+        }}
+      >
+        {messages.map((m, idx) => (
+          <div
+            key={idx}
+            style={{
+              alignSelf: m.sender === 'user' ? 'flex-end' : 'flex-start',
+              maxWidth: '86%',
+              background: m.sender === 'user' ? '#059669' : '#ffffff',
+              color: m.sender === 'user' ? '#ffffff' : '#1e293b',
+              padding: '10px 12px',
+              borderRadius: 12,
+              fontSize: 14,
+              lineHeight: 1.5,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              boxShadow: '0 1px 3px rgba(0,0,0,0.08)'
+            }}
+          >
+            {m.text}
+          </div>
+        ))}
+        {loading && (
+          <div
+            style={{
+              alignSelf: 'flex-start',
+              background: '#ffffff',
+              color: '#64748b',
+              padding: '8px 12px',
+              borderRadius: 12,
+              fontSize: 13
+            }}
+          >
+            Javob tayyorlanmoqda...
+          </div>
+        )}
+        <div ref={chatEndRef} />
+      </div>
+
+      {(uploading || attachedFile) && (
+        <div
+          style={{
+            padding: '6px 12px',
+            background: '#ecfdf5',
+            borderTop: '1px solid #d1fae5',
+            fontSize: 12,
+            color: '#065f46',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8
+          }}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {uploading ? `⏳ ${uploadStatus}` : `📎 ${attachedFile?.name} (${formatSize(attachedFile?.size || 0)})`}
+          </span>
+          {!uploading && attachedFile && (
+            <button
+              onClick={() => setAttachedFile(null)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#dc2626',
+                cursor: 'pointer',
+                fontWeight: 700
+              }}
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
+      <div
+        style={{
+          padding: 10,
+          background: '#ffffff',
+          borderTop: '1px solid #e2e8f0',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8
+        }}
+      >
+        {isAdmin && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              onChange={handleFileChange}
+              style={{ display: 'none' }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading || uploading}
+              title="Fayl yuklash"
+              style={{
+                background: '#f1f5f9',
+                border: '1px solid #cbd5e1',
+                borderRadius: 8,
+                padding: '8px 10px',
+                cursor: loading || uploading ? 'not-allowed' : 'pointer',
+                fontSize: 16
+              }}
+            >
+              📎
+            </button>
+          </>
+        )}
+        <input
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          disabled={loading || uploading}
+          placeholder={isAdmin ? 'Buyruq yozing...' : 'Kimyodan savol yozing...'}
+          style={{
+            flex: 1,
+            padding: '9px 12px',
+            borderRadius: 8,
+            border: '1px solid #cbd5e1',
+            fontSize: 14,
+            outline: 'none'
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => void sendMessage()}
+          disabled={loading || uploading || (!input.trim() && !attachedFile)}
+          style={{
+            background: '#059669',
+            color: '#fff',
+            border: 'none',
+            borderRadius: 8,
+            padding: '9px 14px',
+            fontWeight: 600,
+            fontSize: 14,
+            cursor: loading || uploading || (!input.trim() && !attachedFile) ? 'not-allowed' : 'pointer',
+            opacity: loading || uploading || (!input.trim() && !attachedFile) ? 0.6 : 1
+          }}
+        >
+          Yuborish
+        </button>
+      </div>
+    </div>
+  );
+}
