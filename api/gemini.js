@@ -1,7 +1,29 @@
-const SECTIONS = ['Umumiy kimyo', 'Anorganik kimyo', 'Organik kimyo', 'Kimyoviy masalalar', 'Kimyo kitoblaridan testlar', 'Cho‘kmalar va tuzlar rangi', 'Moddalar nomi'];
+const SECTIONS = [
+  'Umumiy kimyo',
+  'Anorganik kimyo',
+  'Organik kimyo',
+  'Kimyoviy masalalar',
+  'Kimyo kitoblaridan testlar',
+  'Cho‘kmalar va tuzlar rangi',
+  'Moddalar nomi'
+];
 const TYPES = ['Nazariy savol', 'Reaksiya tenglamasi', 'Hisoblash masalasi'];
 const LEVELS = ['Oson', 'O‘rta', 'DTM / Murakkab'];
 const FORMATS = ['yopiq', 'moslashtirish', 'ochiq', 'yozma'];
+
+const normKey = (s) =>
+  String(s ?? '')
+    .toLowerCase()
+    .replace(/[’'‘ʻʼ`´]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+function matchFromList(value, list, fallback) {
+  const n = normKey(value);
+  if (!n) return fallback;
+  const exact = list.find((item) => normKey(item) === n);
+  return exact || fallback;
+}
 
 function normalizeDbQuestion(q, fallbackImage = null) {
   const format = FORMATS.includes(q.savol_formati) ? q.savol_formati : 'yopiq';
@@ -23,10 +45,10 @@ function normalizeDbQuestion(q, fallbackImage = null) {
     variant_e: format === 'moslashtirish' ? (q.variant_e || null) : null,
     variant_f: format === 'moslashtirish' ? (q.variant_f || null) : null,
     togri_javob: togri,
-    bolim: SECTIONS.includes(q.bolim) ? q.bolim : SECTIONS[0],
+    bolim: matchFromList(q.bolim, SECTIONS, SECTIONS[0]),
     mavzu: String(q.mavzu || 'Boshqa').trim(),
-    turi: TYPES.includes(q.turi) ? q.turi : TYPES[0],
-    qiyinlik: LEVELS.includes(q.qiyinlik) ? q.qiyinlik : LEVELS[1],
+    turi: matchFromList(q.turi, TYPES, TYPES[0]),
+    qiyinlik: matchFromList(q.qiyinlik, LEVELS, LEVELS[1]),
     izoh: String(q.izoh || '').trim(),
     is_national_certificate: Boolean(q.is_national_certificate)
   };
@@ -58,6 +80,19 @@ function buildContents(history, userParts) {
   return contents;
 }
 
+async function waitForFileActive(fileUri, apiKey) {
+  const url = fileUri.includes('?') ? `${fileUri}&key=${apiKey}` : `${fileUri}?key=${apiKey}`;
+  for (let i = 0; i < 20; i++) {
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const info = await r.json();
+    const state = info?.state || info?.file?.state;
+    if (state === 'ACTIVE') return;
+    if (state === 'FAILED') throw new Error('Google serveri faylni qayta ishlay olmadi.');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Faqat POST so‘rov qabul qilinadi' });
@@ -69,7 +104,12 @@ export default async function handler(req, res) {
 
   if (!apiKey) return res.status(500).json({ error: 'GEMINI_API_KEY topilmadi' });
 
-  const { action = '', prompt = '', history = [], memory = [], adminPin = '', file = null, fileName = '', mimeType = '', fileSize = 0 } = req.body || {};
+  let body = req.body || {};
+  if (typeof body === 'string') {
+    try { body = JSON.parse(body); } catch { body = {}; }
+  }
+
+  const { action = '', prompt = '', history = [], memory = [], adminPin = '', file = null, fileName = '', mimeType = '', fileSize = 0 } = body;
 
   const sbHeaders = (pin) => ({
     apikey: sbKey,
@@ -91,7 +131,7 @@ export default async function handler(req, res) {
 
   const isAdmin = adminPin ? await checkPin(adminPin) : false;
 
-  // Katta fayllarni (PDF, rasm va h.k.) to'g'ridan-to'g'ri Google serveriga yuklash uchun URL olish
+  // Katta fayllarni (3 MB+) Google File API orqali yuklash uchun URL olish
   if (action === 'start_upload') {
     if (!isAdmin) return res.status(403).json({ error: 'Faqat admin ruxsatiga ega' });
     try {
@@ -124,27 +164,32 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Savol yoki fayl kiritilmadi' });
   }
 
-  const userParts = [];
-  let textPrompt = prompt;
-  let uploadedImageDataUrl = null;
+  try {
+    const userParts = [];
+    let textPrompt = prompt;
+    let uploadedImageDataUrl = null;
 
-  if (file) {
-    if (file.isFileApi && file.fileUri) {
-      userParts.push({ file_data: { mime_type: file.mimeType, file_uri: file.fileUri } });
-    } else if (file.isText && file.data) {
-      textPrompt += `\n\n[YUKLANGAN FAYL: ${file.name}]\n${file.data}`;
-    } else if (!file.isText && file.data && file.mimeType) {
-      userParts.push({ inline_data: { mime_type: file.mimeType, data: file.data } });
-      if (file.mimeType.startsWith('image/')) {
-        uploadedImageDataUrl = `data:${file.mimeType};base64,${file.data}`;
+    if (file) {
+      if (file.isFileApi && file.fileUri) {
+        await waitForFileActive(file.fileUri, apiKey);
+        userParts.push({ file_data: { mime_type: file.mimeType || 'application/pdf', file_uri: file.fileUri } });
+      } else if (file.isText && file.data) {
+        textPrompt += `\n\n[YUKLANGAN FAYL: ${file.name}]\n${file.data}`;
+      } else if (!file.isText && file.data) {
+        const mt = file.mimeType || 'application/octet-stream';
+        userParts.push({ inline_data: { mime_type: mt, data: file.data } });
+        if (mt.startsWith('image/')) {
+          uploadedImageDataUrl = `data:${mt};base64,${file.data}`;
+        }
+      }
+      if (!textPrompt.trim()) {
+        textPrompt = `Yuklangan "${file.name || 'fayl'}" faylini tahlil qil va ichida nechta savol yoki qanday ma’lumot borligini qisqacha bildir.`;
       }
     }
-  }
-  if (textPrompt) userParts.push({ text: textPrompt });
+    if (textPrompt) userParts.push({ text: textPrompt });
 
-  const contents = buildContents(history, userParts);
+    const contents = buildContents(history, userParts);
 
-  try {
     // ================= 1. O'QUVCHI REJIMI: AI USTOZ =================
     if (!isAdmin) {
       const response = await fetch(
@@ -174,10 +219,11 @@ export default async function handler(req, res) {
       : '';
 
     const adminSystemPrompt = `Sen "KIMYO MS" ilovasining bosh boshqaruvchisi — "Gemini Yordamchi"san. Senda Supabase bazasini (questions jadvali) to'liq boshqarish huquqi bor va sen faqat admin (Humoyun ustoz) ko'rsatmalari bilan ishlaysan.
+Admin senga 📎 tugmasi orqali Word (.docx), PDF, Excel, rasm, CSV, TXT va boshqa fayllarni to'g'ridan-to'g'ri yuklay oladi.
 Oldingi barcha suhbatlar, topilgan ID lar va doimiy xotiradagi qoidalarni to'liq eslab qol.${memoryBlock}
 
 MUHIM FORMATLASH QOIDALARI:
-- Fayl (PDF, rasm, Excel) ichida JADVAL bo'lsa, uni aynan Markdown jadval ko'rinishida (| Ustun1 | Ustun2 |\n|---|---|\n| qiymat | qiymat |) saqlab yoz!
+- Fayl (Word, PDF, rasm, Excel) ichida JADVAL bo'lsa, uni aynan Markdown jadval ko'rinishida (| Ustun1 | Ustun2 |\n|---|---|\n| qiymat | qiymat |) saqlab yoz!
 - Kimyoviy formulalarni oddiy matnda to'g'ri yoz: H2SO4, Fe3+, SO4^2-, MgSO4*7H2O, ->, <=>, ->[t°, kat].
 - Agar admin rasm yuklab, o'sha rasmni savolga rasm sifatida biriktirishni so'rasa, "rasm_url": "USE_UPLOADED_IMAGE" deb yoz.
 
