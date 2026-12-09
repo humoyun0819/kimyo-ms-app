@@ -11,6 +11,12 @@ const TYPES = ['Nazariy savol', 'Reaksiya tenglamasi', 'Hisoblash masalasi'];
 const LEVELS = ['Oson', 'O‘rta', 'DTM / Murakkab'];
 const FORMATS = ['yopiq', 'moslashtirish', 'ochiq', 'yozma'];
 
+const MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash'
+];
+
 const normKey = (s) =>
   String(s ?? '')
     .toLowerCase()
@@ -90,6 +96,45 @@ async function waitForFileActive(fileUri, apiKey) {
     if (state === 'FAILED') throw new Error('Google serveri faylni qayta ishlay olmadi.');
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
+}
+
+async function callGeminiWithFallback(apiKey, payload) {
+  let lastError = 'Google serveridan javob olib bo‘lmadi.';
+
+  for (const model of MODELS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          }
+        );
+
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok || data.error) {
+          const msg = data?.error?.message || `HTTP ${res.status}`;
+          lastError = msg;
+
+          if (res.status === 503 || res.status === 429 || /high demand|overloaded|unavailable|quota|not found/i.test(msg)) {
+            await new Promise((r) => setTimeout(r, 600));
+            break;
+          }
+          return { error: msg };
+        }
+
+        return { data };
+      } catch (err) {
+        lastError = err.message;
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+
+  return { error: lastError };
 }
 
 export default async function handler(req, res) {
@@ -239,23 +284,16 @@ export default async function handler(req, res) {
     const contents = buildContents(history, userParts);
 
     if (!isAdmin) {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: {
-              parts: [{
-                text: `Sen "KIMYO MS" platformasining sun'iy intellektli kimyo ustozisan. O'quvchilarga o'zbek tilida, sodda, tushunarli va aniq javob ber. Hisoblash masalalarini imkon qadar proporsiya va diagonal (krest) usulida tushuntir.`
-              }]
-            },
-            contents
-          })
-        }
-      );
-      const data = await response.json();
-      if (data.error) return res.status(200).json({ reply: 'Google xatosi: ' + data.error.message });
+      const { data, error } = await callGeminiWithFallback(apiKey, {
+        system_instruction: {
+          parts: [{
+            text: `Sen "KIMYO MS" platformasining sun'iy intellektli kimyo ustozisan. O'quvchilarga o'zbek tilida, sodda, tushunarli va aniq javob ber. Hisoblash masalalarini imkon qadar proporsiya va diagonal (krest) usulida tushuntir.`
+          }]
+        },
+        contents
+      });
+
+      if (error) return res.status(200).json({ reply: 'Google xatosi: ' + error });
       const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Javob olib bo‘lmadi.';
       return res.status(200).json({ reply });
     }
@@ -264,9 +302,18 @@ export default async function handler(req, res) {
       ? `\n\nADMINNING DOIMIY XOTIRADAGI KO'RSATMALARI (har doim amal qil):\n${memory.map((m, i) => `${i + 1}. ${m}`).join('\n')}`
       : '';
 
-    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining bosh boshqaruvchisi — "Gemini Yordamchi"san. Senda Supabase bazasini (questions jadvali) to'liq boshqarish huquqi bor va sen faqat admin (Humoyun ustoz) ko'rsatmalari bilan ishlaysan.
-Admin senga 📎 tugmasi orqali Word (.docx), PDF, Excel, rasm, CSV, TXT va boshqa fayllarni to'g'ridan-to'g'ri yuklay oladi.
-Oldingi barcha suhbatlar, topilgan ID lar va doimiy xotiradagi qoidalarni to'liq eslab qol.${memoryBlock}
+    const adminSystemPrompt = `Sen "KIMYO MS" ilovasining to'liq huquqli SUPER-ADMIN boshqaruvchisi — "Gemini Yordamchi"san.
+Senga ilova egasi (Humoyun ustoz) tomonidan BARCHA HUQUQLAR berilgan:
+1. Savol qo'shish (add_questions) — matn, rasm, Word, PDF, Excel, CSV fayllardan savollarni ajratib bazaga yozish.
+2. Savollarni qidirish (search_questions) — ID, matn yoki mavzu bo'yicha topish.
+3. Bitta yoki bir nechta savolni tahrirlash (update_question) va ommaviy o'zgartirish (bulk_update — masalan, ma'lum bo'lim/mavzudagi barcha savollarni yangilash).
+4. ID bo'yicha o'chirish (delete_questions), filtr bo'yicha o'chirish (delete_by_filter) va butun bazani tozalash (clear_all).
+5. Statistika olish (get_stats) — bo'limlar va formatlar bo'yicha batafsil hisobot.
+6. Admin parolini (PIN) almashtirish (change_pin) — yangi parol aytilsa darhol almashtir; aytilmagan bo'lsa, "chat" amalida qaysi yangi parolni qo'yishni so'ra.
+7. Ilova sozlamalarini o'zgartirish (update_setting) — masalan: app_title (sayt nomi), banner_text (sayt tepasidagi e'lon), dtm_minutes (DTM imtihon vaqti), dtm_count (DTM savollar soni) va boshqa sozlamalar.
+8. Doimiy xotiraga qoidalarni saqlash (save_memory / remember).
+
+Hech qachon "mening huquqim yo'q" yoki "buni qila olmayman" dema — adminning har bir ko'rsatmasini bajar!${memoryBlock}
 
 MUHIM FORMATLASH QOIDALARI:
 - Fayl (Word, PDF, rasm, Excel) ichida JADVAL bo'lsa, uni aynan Markdown jadval ko'rinishida (| Ustun1 | Ustun2 |\n|---|---|\n| qiymat | qiymat |) saqlab yoz!
@@ -275,12 +322,14 @@ MUHIM FORMATLASH QOIDALARI:
 
 FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
 {
-  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "delete_by_filter" | "clear_all" | "update_question" | "get_stats" | "save_memory",
-  "reply": "Adminga o'zbek tilida samimiy va aniq javob",
-  "remember": "Agar admin biror qoida yoki ma'lumotni doimiy eslab qolishni aytsa, shu yerga qisqa qilib yoz",
+  "action": "chat" | "add_questions" | "search_questions" | "delete_questions" | "delete_by_filter" | "clear_all" | "update_question" | "bulk_update" | "get_stats" | "save_memory" | "change_pin" | "update_setting",
+  "reply": "Adminga o'zbek tilida aniq va bajarilgan ish hisoboti",
+  "remember": "Doimiy eslab qolish kerak bo'lgan qoida (bo'lsa)",
+  "new_pin": "Yangi admin paroli (change_pin uchun)",
+  "setting": { "key": "app_title | banner_text | dtm_minutes | dtm_count", "value": "yangi qiymat" },
   "questions": [
     {
-      "savol": "Savol matni (jadval bo'lsa Markdown jadval bilan)",
+      "savol": "Savol matni",
       "savol_formati": "yopiq | moslashtirish | ochiq | yozma",
       "rasm_url": "",
       "variant_a": "", "variant_b": "", "variant_c": "", "variant_d": "", "variant_e": "", "variant_f": "",
@@ -295,26 +344,18 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
   ],
   "search_term": "qidirilayotgan so'z",
   "ids": ["o'chiriladigan savol ID lari"],
-  "filter": { "bolim": "", "mavzu": "", "qiyinlik": "", "savol_formati": "" },
+  "filter": { "bolim": "", "mavzu": "", "turi": "", "qiyinlik": "", "savol_formati": "" },
   "update_id": "tahrirlanadigan savol ID si",
   "update_fields": {}
 }`;
 
-    const aiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: adminSystemPrompt }] },
-          contents,
-          generationConfig: { responseMimeType: 'application/json' }
-        })
-      }
-    );
+    const { data: aiData, error: aiError } = await callGeminiWithFallback(apiKey, {
+      system_instruction: { parts: [{ text: adminSystemPrompt }] },
+      contents,
+      generationConfig: { responseMimeType: 'application/json' }
+    });
 
-    const aiData = await aiRes.json();
-    if (aiData.error) return res.status(200).json({ reply: 'Google xatosi: ' + aiData.error.message });
+    if (aiError) return res.status(200).json({ reply: 'Google xatosi: ' + aiError });
 
     const rawText = aiData?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     let cmd;
@@ -328,7 +369,32 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
     let reply = cmd.reply || '';
     const newMemory = typeof cmd.remember === 'string' && cmd.remember.trim() ? cmd.remember.trim() : '';
 
-    if (cmd.action === 'clear_all') {
+    if (cmd.action === 'change_pin' && cmd.new_pin) {
+      const cleanPin = String(cmd.new_pin).trim();
+      const r = await fetch(`${sbUrl}/rest/v1/rpc/change_admin_pin`, {
+        method: 'POST',
+        headers: sbHeaders(adminPin),
+        body: JSON.stringify({ p_old_pin: adminPin, p_new_pin: cleanPin })
+      });
+      if (r.ok && (await r.json()) === true) {
+        reply += `\n\n🔐 Admin paroli muvaffaqiyatli "${cleanPin}" ga o‘zgartirildi! Keyingi safar shu yangi parol bilan kirasiz.`;
+      } else {
+        reply += `\n\n⚠️ Parolni o‘zgartirish uchun avval Supabase SQL Editor’da 1-qadamdagi SQL skriptni bir marta ishga tushiring.`;
+      }
+    } else if (cmd.action === 'update_setting' && cmd.setting?.key) {
+      const r = await fetch(`${sbUrl}/rest/v1/app_settings`, {
+        method: 'POST',
+        headers: { ...sbHeaders(adminPin), Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          key: String(cmd.setting.key).trim(),
+          value: String(cmd.setting.value ?? ''),
+          updated_at: new Date().toISOString()
+        })
+      });
+      reply += r.ok
+        ? `\n\n⚙️ Sozlama yangilandi: ${cmd.setting.key} = "${cmd.setting.value}"`
+        : `\n\n❌ Sozlamani saqlashda xatolik: ${await r.text()}`;
+    } else if (cmd.action === 'clear_all') {
       const r = await fetch(`${sbUrl}/rest/v1/questions?id=not.is.null`, {
         method: 'DELETE',
         headers: { ...sbHeaders(adminPin), Prefer: 'return=minimal' }
@@ -351,6 +417,26 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
         if (r.ok) {
           const d = await r.json();
           reply += `\n\n🗑️ Filtr bo‘yicha ${d.length} ta savol o‘chirildi! (Sahifani yangilang)`;
+        } else {
+          reply += `\n\n❌ Xatolik: ${await r.text()}`;
+        }
+      }
+    } else if (cmd.action === 'bulk_update' && cmd.filter && cmd.update_fields) {
+      const params = [];
+      for (const [k, v] of Object.entries(cmd.filter)) {
+        if (v) params.push(`${encodeURIComponent(k)}=eq.${encodeURIComponent(String(v))}`);
+      }
+      if (!params.length) {
+        reply += `\n\n❌ Ommaviy tahrirlash uchun filtr (bo‘lim, mavzu yoki format) ko‘rsating.`;
+      } else {
+        const r = await fetch(`${sbUrl}/rest/v1/questions?${params.join('&')}`, {
+          method: 'PATCH',
+          headers: { ...sbHeaders(adminPin), Prefer: 'return=representation' },
+          body: JSON.stringify(cmd.update_fields)
+        });
+        if (r.ok) {
+          const d = await r.json();
+          reply += `\n\n✏️ Filtr bo‘yicha ${d.length} ta savol ommaviy yangilandi! (Sahifani yangilang)`;
         } else {
           reply += `\n\n❌ Xatolik: ${await r.text()}`;
         }
@@ -416,7 +502,11 @@ FAQAT quyidagi JSON formatda javob qaytar (boshqa matn yozma):
       const stats = r.ok ? await r.json() : [];
       const total = stats.reduce((s, x) => s + Number(x.n || 0), 0);
       const ms = stats.reduce((s, x) => s + Number(x.n_ms || 0), 0);
-      reply += `\n\n📊 Bazada jami: ${total} ta savol (shundan ${ms} tasi Milliy Sertifikat).`;
+      const bySec = SECTIONS.map((sec) => {
+        const n = stats.filter((x) => x.bolim === sec).reduce((s, x) => s + Number(x.n || 0), 0);
+        return n ? `• ${sec}: ${n} ta` : null;
+      }).filter(Boolean).join('\n');
+      reply += `\n\n📊 Bazada jami: ${total} ta savol (shundan ${ms} tasi Milliy Sertifikat).\n${bySec}`;
     }
 
     if (newMemory) {
