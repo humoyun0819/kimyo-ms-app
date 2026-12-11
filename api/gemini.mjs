@@ -12,9 +12,8 @@ const LEVELS = ['Oson', 'O‘rta', 'DTM / Murakkab'];
 const FORMATS = ['yopiq', 'moslashtirish', 'ochiq', 'yozma'];
 
 const MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash'
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-pro'
 ];
 
 const normKey = (s) =>
@@ -119,7 +118,7 @@ async function callGeminiWithFallback(apiKey, payload) {
           const msg = data?.error?.message || `HTTP ${res.status}`;
           lastError = msg;
 
-          if (res.status === 503 || res.status === 429 || /high demand|overloaded|unavailable|quota|not found/i.test(msg)) {
+          if (res.status === 503 || res.status === 429 || /high demand|overloaded|unavailable|quota|not found|no longer available/i.test(msg)) {
             await new Promise((r) => setTimeout(r, 600));
             break;
           }
