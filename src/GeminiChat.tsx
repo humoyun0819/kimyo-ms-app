@@ -24,7 +24,7 @@ const SB_KEY = String(ENV.VITE_SUPABASE_ANON_KEY ?? '').trim();
 const STUDENT_KEY = 'kimyo-student-chat';
 const ADMIN_KEY = 'kimyo-admin-chat';
 const MEMORY_KEY = 'kimyo-admin-memory';
-const INLINE_LIMIT = 3 * 1024 * 1024; // 3 MB gacha to'g'ridan-to'g'ri yuboriladi
+const INLINE_LIMIT = 3 * 1024 * 1024;
 const TEXT_INLINE_LIMIT = 2.5 * 1024 * 1024;
 
 const STUDENT_WELCOME: Message = {
@@ -377,7 +377,6 @@ export default function GeminiChat() {
     try {
       const lower = file.name.toLowerCase();
 
-      // 1) Rasmlar — avtomatik siqiladi (istalgan hajm)
       if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(lower)) {
         const compressed = await compressImageToBase64(file);
         setAttachedFile({
@@ -390,19 +389,16 @@ export default function GeminiChat() {
         return;
       }
 
-      // 2) Word (.docx) — matn va jadvallari bilan to'g'ridan-to'g'ri o'qiladi
       if (lower.endsWith('.docx')) {
         const text = await extractDocxText(file);
         await attachTextContent(file.name, text);
         return;
       }
 
-      // 3) Eski Word (.doc) formati
       if (lower.endsWith('.doc')) {
         throw new Error('Eski .doc formatini Word dasturida .docx yoki .pdf qilib saqlab yuklang.');
       }
 
-      // 4) Excel (.xlsx, .xls, .ods) — barcha varaqlar o'qiladi
       if (/\.(xlsx|xls|ods)$/i.test(lower)) {
         const buf = await file.arrayBuffer();
         const wb = XLSX.read(buf, { type: 'array' });
@@ -414,7 +410,6 @@ export default function GeminiChat() {
         return;
       }
 
-      // 5) Matn va kod fayllari (.txt, .csv, .json, .md, .html, .xml va h.k.)
       const isText =
         /\.(txt|csv|tsv|json|md|html?|xml|sql|js|ts|tsx|jsx|css|py|tex|log)$/i.test(lower) ||
         file.type.startsWith('text/');
@@ -424,8 +419,6 @@ export default function GeminiChat() {
         return;
       }
 
-      // 6) PDF, audio, video va boshqa fayllar:
-      // 3 MB gacha — to'g'ridan-to'g'ri base64 (CORS xatosiz, eng tezkor usul)
       const mimeType = guessMimeType(file);
       if (file.size <= INLINE_LIMIT) {
         const base64 = await blobToBase64(file);
@@ -439,7 +432,6 @@ export default function GeminiChat() {
         return;
       }
 
-      // 3 MB dan katta fayllar — Supabase Storage → server → Google File API (CORS muammosiz)
       const uploaded = await uploadLargeViaSupabase(file, file.name, mimeType);
       setAttachedFile(uploaded);
     } catch (err) {
