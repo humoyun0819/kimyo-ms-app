@@ -17,6 +17,11 @@ interface AttachedFile {
   isFileApi?: boolean;
 }
 
+interface PendingConfirmation {
+  token: string;
+  action: string;
+}
+
 const ENV = ((import.meta as unknown as { env?: Record<string, string> }).env) || {};
 const SB_URL = String(ENV.VITE_SUPABASE_URL ?? '').trim().replace(/\/$/, '');
 const SB_KEY = String(ENV.VITE_SUPABASE_ANON_KEY ?? '').trim();
@@ -251,6 +256,7 @@ export default function GeminiChat() {
   const [uploadStatus, setUploadStatus] = useState('');
   const [adminPin, setAdminPin] = useState('');
   const [attachedFile, setAttachedFile] = useState<AttachedFile | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
 
   const [studentMsgs, setStudentMsgs] = useState<Message[]>(() => loadList(STUDENT_KEY, [STUDENT_WELCOME]));
   const [adminMsgs, setAdminMsgs] = useState<Message[]>(() => loadList(ADMIN_KEY, [ADMIN_WELCOME]));
@@ -296,6 +302,7 @@ export default function GeminiChat() {
   }, [memory]);
 
   const clearHistory = () => {
+    setPendingConfirmation(null);
     if (isAdmin) {
       setAdminMsgs([ADMIN_WELCOME]);
       try { localStorage.removeItem(ADMIN_KEY); } catch { /* */ }
@@ -469,10 +476,35 @@ export default function GeminiChat() {
     const text = input.trim();
     if ((!text && !attachedFile) || loading || uploading) return;
 
+    const confirmation = pendingConfirmation;
+    const normalizedText = text.toLowerCase().replace(/[.!?]/g, '').trim();
+    const confirmsAction = /^(tasdiqlayman|ha|ha tasdiqlayman|confirm|yes)$/.test(normalizedText);
+    const cancelsAction = /^(bekor|bekor qil|yo'q|yoq|cancel|no)$/.test(normalizedText);
+
     const currentFile = attachedFile;
     const displayMsg = currentFile
       ? `${text ? `${text}\n` : ''}📎 ${currentFile.name} (${formatSize(currentFile.size)})`
       : text;
+
+    if (confirmation && !confirmsAction) {
+      setInput('');
+      setAttachedFile(null);
+      if (cancelsAction) {
+        setPendingConfirmation(null);
+        setMessages((prev) => [
+          ...prev,
+          { sender: 'user', text: displayMsg },
+          { sender: 'ai', text: 'Amal bekor qilindi.' }
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          { sender: 'user', text: displayMsg },
+          { sender: 'ai', text: 'Amal hali bajarilmadi. Bajarish uchun faqat “TASDIQLAYMAN”, bekor qilish uchun “BEKOR” deb yozing.' }
+        ]);
+      }
+      return;
+    }
 
     const historyToSend = messages.slice(-50);
     setMessages((prev) => [...prev, { sender: 'user', text: displayMsg }]);
@@ -489,12 +521,18 @@ export default function GeminiChat() {
           history: historyToSend,
           memory: isAdmin ? memory : [],
           adminPin,
-          file: currentFile
+          file: currentFile,
+          ...(confirmation ? { confirmationToken: confirmation.token } : {})
         })
       });
 
       const raw = await res.text();
-      let data: { reply?: string; newMemory?: string; error?: string } = {};
+      let data: {
+        reply?: string;
+        newMemory?: string;
+        error?: string;
+        pendingConfirmation?: PendingConfirmation;
+      } = {};
       try {
         data = JSON.parse(raw);
       } catch {
@@ -504,6 +542,9 @@ export default function GeminiChat() {
       if (!res.ok) {
         throw new Error(data.error || `Server xatosi (${res.status})`);
       }
+
+      if (confirmation) setPendingConfirmation(null);
+      if (data.pendingConfirmation) setPendingConfirmation(data.pendingConfirmation);
 
       if (data.newMemory && isAdmin) {
         const mem = data.newMemory;
