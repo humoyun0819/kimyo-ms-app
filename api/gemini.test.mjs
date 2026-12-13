@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import handler, {
   createConfirmationToken,
+  MODELS,
   requiresConfirmation,
   verifyConfirmationToken
 } from './gemini.mjs';
+
+test('uses currently available Gemini model aliases', () => {
+  assert.deepEqual(MODELS, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+});
 
 test('confirmation tokens are signed, expire, and are tied to the admin PIN', () => {
   const cmd = { action: 'clear_all' };

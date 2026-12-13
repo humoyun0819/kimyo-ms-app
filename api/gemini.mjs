@@ -190,9 +190,9 @@ function isConfirmation(prompt) {
   return /^(tasdiqlayman|ha|ha tasdiqlayman|confirm|yes)[.! ]*$/i.test(String(prompt).trim());
 }
 
-const MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-pro'
+export const MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite'
 ];
 
 const normKey = (s) =>
