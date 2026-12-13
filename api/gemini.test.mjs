@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import handler, {
+  createConfirmationToken,
+  requiresConfirmation,
+  verifyConfirmationToken
+} from './gemini.mjs';
+
+test('confirmation tokens are signed, expire, and are tied to the admin PIN', () => {
+  const cmd = { action: 'clear_all' };
+  const token = createConfirmationToken(cmd, 'test-api-key', '1234', 1000);
+
+  assert.deepEqual(verifyConfirmationToken(token, 'test-api-key', '1234', 1001), cmd);
+  assert.equal(verifyConfirmationToken(token, 'test-api-key', '5678', 1001), null);
+  assert.equal(verifyConfirmationToken(token, 'test-api-key', '1234', 601001), null);
+  assert.equal(verifyConfirmationToken(`${token}tampered`, 'test-api-key', '1234', 1001), null);
+  assert.equal(requiresConfirmation('clear_all'), true);
+  assert.equal(requiresConfirmation('get_stats'), false);
+});
+
+test('a bulk deletion is not executed until its signed confirmation is submitted', async (t) => {
+  const previousEnv = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY
+  };
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-api-key';
+  process.env.SUPABASE_URL = 'https://supabase.example';
+  process.env.SUPABASE_ANON_KEY = 'test-supabase-key';
+
+  let deleteCount = 0;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target.endsWith('/rpc/check_admin_pin')) {
+      return new Response('true', { status: 200 });
+    }
+    if (target.includes('generativelanguage.googleapis.com')) {
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              functionCall: {
+                name: 'admin_action',
+                args: { action: 'clear_all', reply: 'Barcha savollarni o‘chirmoqchisiz.' }
+              }
+            }]
+          }
+        }]
+      }), { status: 200 });
+    }
+    if (target.endsWith('/rest/v1/questions?id=not.is.null') && options.method === 'DELETE') {
+      deleteCount += 1;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected request: ${options.method || 'GET'} ${target}`);
+  };
+
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const makeRes = () => ({
+    statusCode: 200,
+    body: null,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; }
+  });
+
+  const pendingRes = makeRes();
+  await handler({
+    method: 'POST',
+    body: { prompt: 'Barcha savollarni o‘chir', adminPin: '1234' }
+  }, pendingRes);
+
+  assert.equal(pendingRes.statusCode, 200);
+  assert.ok(pendingRes.body.pendingConfirmation?.token);
+  assert.equal(deleteCount, 0);
+
+  const confirmedRes = makeRes();
+  await handler({
+    method: 'POST',
+    body: {
+      prompt: 'TASDIQLAYMAN',
+      adminPin: '1234',
+      confirmationToken: pendingRes.body.pendingConfirmation.token
+    }
+  }, confirmedRes);
+
+  assert.equal(confirmedRes.statusCode, 200);
+  assert.match(confirmedRes.body.reply, /to‘liq o‘chirildi/);
+  assert.equal(deleteCount, 1);
+});
+
+test('uploaded inline files use Gemini REST camel-case fields', async (t) => {
+  const previousEnv = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY
+  };
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-api-key';
+  process.env.SUPABASE_URL = 'https://supabase.example';
+  process.env.SUPABASE_ANON_KEY = 'test-supabase-key';
+
+  let geminiPayload;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target.endsWith('/rpc/check_admin_pin')) {
+      return new Response('true', { status: 200 });
+    }
+    if (target.includes('generativelanguage.googleapis.com')) {
+      geminiPayload = JSON.parse(options.body);
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              functionCall: {
+                name: 'admin_action',
+                args: { action: 'chat', reply: 'Rasm tahlil qilindi.' }
+              }
+            }]
+          }
+        }]
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected request: ${options.method || 'GET'} ${target}`);
+  };
+
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const res = {
+    statusCode: 200,
+    body: null,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; }
+  };
+  await handler({
+    method: 'POST',
+    body: {
+      prompt: 'Rasmni tahlil qil',
+      adminPin: '1234',
+      file: { name: 'test.png', mimeType: 'image/png', data: 'aW1hZ2U=', isText: false }
+    }
+  }, res);
+
+  const parts = geminiPayload.contents.at(-1).parts;
+  assert.ok(parts.some((part) => part.inlineData?.mimeType === 'image/png'));
+  assert.equal(parts.some((part) => part.inline_data), false);
+  assert.match(res.body.reply, /Rasm tahlil qilindi/);
+});
