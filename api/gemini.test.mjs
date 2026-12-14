@@ -7,8 +7,8 @@ import handler, {
   verifyConfirmationToken
 } from './gemini.mjs';
 
-test('uses currently available Gemini model aliases', () => {
-  assert.deepEqual(MODELS, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+test('uses the Gemini models recommended by the API error', () => {
+  assert.deepEqual(MODELS, ['gemini-3.5-flash-lite', 'gemini-3.5-flash']);
 });
 
 test('confirmation tokens are signed, expire, and are tied to the admin PIN', () => {
