@@ -1934,8 +1934,8 @@ function Stats({ stats }) {
       <Card className="p-5 bg-gradient-to-br from-emerald-600 to-cyan-700 !border-transparent text-white">
         <Database size={26} className="mb-2 opacity-80" />
         <div className="text-[44px] font-extrabold leading-none tabular-nums">{fmtNum(total)}</div>
-        <div className="text-emerald-50 mt-1">ta savol bazada</div>
-        <div className="text-[13px] text-emerald-100/90 mt-3">{new Set(stats.map((r) => r.mavzu)).size} ta mavzu · {fmtNum(ms)} ta Milliy Sertifikat savoli</div>
+        <div className="text-white/90 mt-1">ta savol bazada</div>
+        <div className="text-[13px] text-white/80 mt-3">{new Set(stats.map((r) => r.mavzu)).size} ta mavzu · {fmtNum(ms)} ta Milliy Sertifikat savoli</div>
       </Card>
       <Bars title="Savol formati bo‘yicha" data={agg('savol_formati', FORMATS)} color="bg-violet-500" labels={FORMAT_LABEL} />
       <Bars title="Bo‘limlar bo‘yicha" data={agg('bolim', SECTIONS)} color="bg-emerald-500" />
