@@ -256,6 +256,7 @@ export default function GeminiChat() {
   const [uploadStatus, setUploadStatus] = useState('');
   const [adminPin, setAdminPin] = useState('');
   const [attachedFile, setAttachedFile] = useState<AttachedFile | null>(null);
+  const [conversationFile, setConversationFile] = useState<AttachedFile | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
 
   const [studentMsgs, setStudentMsgs] = useState<Message[]>(() => loadList(STUDENT_KEY, [STUDENT_WELCOME]));
@@ -286,6 +287,10 @@ export default function GeminiChat() {
   const setMessages = isAdmin ? setAdminMsgs : setStudentMsgs;
 
   useEffect(() => {
+    if (!isAdmin) setConversationFile(null);
+  }, [isAdmin]);
+
+  useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isOpen]);
 
@@ -303,6 +308,7 @@ export default function GeminiChat() {
 
   const clearHistory = () => {
     setPendingConfirmation(null);
+    setConversationFile(null);
     if (isAdmin) {
       setAdminMsgs([ADMIN_WELCOME]);
       try { localStorage.removeItem(ADMIN_KEY); } catch { /* */ }
@@ -482,6 +488,7 @@ export default function GeminiChat() {
     const cancelsAction = /^(bekor|bekor qil|yo'q|yoq|cancel|no)$/.test(normalizedText);
 
     const currentFile = attachedFile;
+    const fileForRequest = confirmation ? null : (currentFile || (isAdmin ? conversationFile : null));
     const displayMsg = currentFile
       ? `${text ? `${text}\n` : ''}📎 ${currentFile.name} (${formatSize(currentFile.size)})`
       : text;
@@ -507,6 +514,7 @@ export default function GeminiChat() {
     }
 
     const historyToSend = messages.slice(-50);
+    if (isAdmin && currentFile) setConversationFile(currentFile);
     setMessages((prev) => [...prev, { sender: 'user', text: displayMsg }]);
     setInput('');
     setAttachedFile(null);
@@ -521,7 +529,7 @@ export default function GeminiChat() {
           history: historyToSend,
           memory: isAdmin ? memory : [],
           adminPin,
-          file: currentFile,
+          file: fileForRequest,
           ...(confirmation ? { confirmationToken: confirmation.token } : {})
         })
       });
@@ -705,7 +713,7 @@ export default function GeminiChat() {
         <div ref={chatEndRef} />
       </div>
 
-      {(uploading || attachedFile) && (
+      {(uploading || attachedFile || (isAdmin && conversationFile)) && (
         <div
           style={{
             padding: '6px 12px',
@@ -720,11 +728,19 @@ export default function GeminiChat() {
           }}
         >
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {uploading ? `⏳ ${uploadStatus}` : `📎 ${attachedFile?.name} (${formatSize(attachedFile?.size || 0)})`}
+            {uploading
+              ? `⏳ ${uploadStatus}`
+              : attachedFile
+                ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})`
+                : `📎 Davomiy suhbat fayli: ${conversationFile?.name}`}
           </span>
-          {!uploading && attachedFile && (
+          {!uploading && (attachedFile || conversationFile) && (
             <button
-              onClick={() => setAttachedFile(null)}
+              onClick={() => {
+                if (attachedFile) setAttachedFile(null);
+                else setConversationFile(null);
+              }}
+              title={attachedFile ? 'Yuboriladigan faylni olib tashlash' : 'Suhbat faylini unutish'}
               style={{
                 background: 'transparent',
                 border: 'none',
