@@ -15,6 +15,14 @@ interface AttachedFile {
   fileUri?: string;
   isText?: boolean;
   isFileApi?: boolean;
+  imageAssets?: EmbeddedImage[];
+}
+
+interface EmbeddedImage {
+  name: string;
+  mimeType: string;
+  data: string;
+  sourcePage?: number;
 }
 
 interface PendingConfirmation {
@@ -31,6 +39,12 @@ const ADMIN_KEY = 'kimyo-admin-chat';
 const MEMORY_KEY = 'kimyo-admin-memory';
 const INLINE_LIMIT = 3 * 1024 * 1024;
 const TEXT_INLINE_LIMIT = 2.5 * 1024 * 1024;
+const PDF_INLINE_LIMIT = 512 * 1024;
+const PDF_VISUALS_LIMIT = 2.5 * 1024 * 1024;
+const PDF_PAGE_RENDER_MAX = 1200;
+const PDF_MAX_PAGES = 40;
+const MAX_FILE_IMAGE_ASSETS = 40;
+const MAX_FILE_IMAGE_BYTES = 2.5 * 1024 * 1024;
 
 const STUDENT_WELCOME: Message = {
   sender: 'ai',
@@ -124,10 +138,28 @@ async function compressImageToBase64(file: File, maxDim = 1600): Promise<{ data:
   }
 }
 
-async function unzipEntry(file: File, targetPath: string): Promise<Uint8Array | null> {
+async function compressImageAsset(name: string, mimeType: string, bytes: Uint8Array): Promise<EmbeddedImage> {
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  const blob = new Blob([buffer], { type: mimeType });
+  const compressed = await compressImageToBase64(new File([blob], name, { type: mimeType }), 1200);
+  return { name, mimeType: compressed.mimeType, data: compressed.data };
+}
+
+function validateImageAssets(images: EmbeddedImage[]): EmbeddedImage[] {
+  if (images.length > MAX_FILE_IMAGE_ASSETS) {
+    throw new Error(`Faylda ${images.length} ta rasm bor. Rasmlarni to‘liq qo‘shish uchun faylni ${MAX_FILE_IMAGE_ASSETS} tadan kam rasmli bo‘laklarga ajrating.`);
+  }
+  const totalSize = images.reduce((sum, image) => sum + image.data.length, 0);
+  if (totalSize > MAX_FILE_IMAGE_BYTES) {
+    throw new Error('Fayldagi siqilgan rasmlar jami 2.5 MB dan katta. Faylni kichikroq bo‘laklarga ajrating.');
+  }
+  return images;
+}
+
+async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-
   let eocd = -1;
   const minPos = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minPos; i--) {
@@ -136,8 +168,9 @@ async function unzipEntry(file: File, targetPath: string): Promise<Uint8Array | 
       break;
     }
   }
-  if (eocd < 0) return null;
+  if (eocd < 0) return new Map();
 
+  const entries = new Map<string, Uint8Array>();
   const entryCount = view.getUint16(eocd + 10, true);
   let pos = view.getUint32(eocd + 16, true);
   const decoder = new TextDecoder('utf-8');
@@ -152,29 +185,107 @@ async function unzipEntry(file: File, targetPath: string): Promise<Uint8Array | 
     const localOffset = view.getUint32(pos + 42, true);
     const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
 
-    if (name === targetPath) {
-      if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) return null;
-      const lhNameLen = view.getUint16(localOffset + 26, true);
-      const lhExtraLen = view.getUint16(localOffset + 28, true);
-      const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
-      const slice = bytes.slice(dataStart, dataStart + compSize);
-      if (method === 0) return slice;
-      if (method === 8) {
-        const ds = new DecompressionStream('deflate-raw');
-        const writer = ds.writable.getWriter();
-        writer.write(slice);
-        writer.close();
-        return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    const neededEntry =
+      name === 'word/document.xml' ||
+      name === 'word/_rels/document.xml.rels' ||
+      /^word\/media\//i.test(name) ||
+      /^xl\/media\//i.test(name) ||
+      /^xl\/drawings\/.*\.xml$/i.test(name) ||
+      /^xl\/drawings\/_rels\/.*\.rels$/i.test(name) ||
+      /^xl\/worksheets\/_rels\/.*\.rels$/i.test(name) ||
+      name === 'xl/workbook.xml' ||
+      name === 'xl/_rels/workbook.xml.rels' ||
+      /^Pictures\//i.test(name);
+    if (
+      neededEntry &&
+      !name.endsWith('/') &&
+      localOffset + 30 <= bytes.length &&
+      view.getUint32(localOffset, true) === 0x04034b50
+    ) {
+      const localNameLen = view.getUint16(localOffset + 26, true);
+      const localExtraLen = view.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+      const compressed = bytes.slice(dataStart, dataStart + compSize);
+      if (method === 0) entries.set(name, compressed);
+      else if (method === 8) {
+        const stream = new DecompressionStream('deflate-raw');
+        const writer = stream.writable.getWriter();
+        await writer.write(compressed);
+        await writer.close();
+        entries.set(name, new Uint8Array(await new Response(stream.readable).arrayBuffer()));
       }
-      return null;
     }
 
     pos += 46 + nameLen + extraLen + commentLen;
   }
-  return null;
+  return entries;
 }
 
-function readWordParagraph(pEl: Element): string {
+function mimeTypeForImagePath(path: string): string {
+  const ext = path.split('.').pop()?.toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'svg') return 'image/svg+xml';
+  return 'image/png';
+}
+
+function resolveArchiveTarget(basePath: string, target: string): string {
+  const parts = target.startsWith('/') ? [] : basePath.split('/').filter(Boolean);
+  for (const part of target.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return parts.join('/');
+}
+
+async function renderPdfPages(file: File): Promise<EmbeddedImage[]> {
+  const [pdfjsLib, worker] = await Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+  ]);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = worker.default;
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  if (pdf.numPages > PDF_MAX_PAGES) {
+    throw new Error(`PDF ${pdf.numPages} sahifadan iborat. Rasm/jadvallarni to‘liq saqlash uchun uni ${PDF_MAX_PAGES} sahifadan kichik bo‘laklarga ajrating.`);
+  }
+  const images: EmbeddedImage[] = [];
+  let totalSize = 0;
+
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+    const page = await pdf.getPage(pageNumber);
+    const originalViewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(1.5, PDF_PAGE_RENDER_MAX / Math.max(originalViewport.width, originalViewport.height));
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width));
+    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('PDF sahifasini rasmga aylantirib bo‘lmadi.');
+    await page.render({ canvas, canvasContext: context, viewport }).promise;
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((result) => result ? resolve(result) : reject(new Error('PDF sahifasi rasm sifatida saqlanmadi.')), 'image/jpeg', 0.78);
+    });
+    const data = await blobToBase64(blob);
+    totalSize += data.length;
+    if (totalSize > PDF_VISUALS_LIMIT) {
+      throw new Error('PDF sahifalaridagi rasmlar hajmi katta. Faylni kichikroq PDF bo‘laklariga ajratib yuboring.');
+    }
+    images.push({
+      name: `${file.name} — PDF ${pageNumber}-sahifa`,
+      mimeType: 'image/jpeg',
+      data,
+      sourcePage: pageNumber
+    });
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  return images;
+}
+
+function readWordParagraph(pEl: Element, imageIndexByRelationship: Map<string, number> = new Map()): string {
   const parts: string[] = [];
   const walk = (node: Element) => {
     for (const child of Array.from(node.children)) {
@@ -188,6 +299,14 @@ function readWordParagraph(pEl: Element): string {
           if (rc.localName === 't') runText += rc.textContent || '';
           else if (rc.localName === 'tab') runText += '\t';
           else if (rc.localName === 'br' || rc.localName === 'cr') runText += '\n';
+          else if (rc.localName === 'drawing' || rc.localName === 'pict') {
+            const blips = Array.from(rc.getElementsByTagName('*')).filter((el) => el.localName === 'blip');
+            for (const blip of blips) {
+              const relationshipId = blip.getAttribute('r:embed') || blip.getAttribute('embed') || '';
+              const imageIndex = imageIndexByRelationship.get(relationshipId);
+              if (imageIndex) parts.push(`[RASM ${imageIndex}]`);
+            }
+          }
         }
         if (val === 'superscript' && /^[+\-−\d]+$/.test(runText.trim())) {
           parts.push(`^{${runText.trim()}}`);
@@ -203,18 +322,46 @@ function readWordParagraph(pEl: Element): string {
   return parts.join('');
 }
 
-async function extractDocxText(file: File): Promise<string> {
-  const xmlBytes = await unzipEntry(file, 'word/document.xml');
+async function extractDocx(file: File): Promise<{ text: string; imageAssets: EmbeddedImage[] }> {
+  const entries = await unzipEntries(file);
+  const xmlBytes = entries.get('word/document.xml');
   if (!xmlBytes) throw new Error('Word (.docx) fayli ichidan matn topilmadi.');
   const xml = new TextDecoder('utf-8').decode(xmlBytes);
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const relationshipsXml = entries.get('word/_rels/document.xml.rels');
+  const relationshipsDoc = relationshipsXml
+    ? new DOMParser().parseFromString(new TextDecoder('utf-8').decode(relationshipsXml), 'application/xml')
+    : null;
+  const targetsByRelationship = new Map<string, string>();
+  for (const relation of Array.from(relationshipsDoc?.getElementsByTagName('*') || [])) {
+    if (relation.localName !== 'Relationship' || !String(relation.getAttribute('Type') || '').endsWith('/image')) continue;
+    const target = resolveArchiveTarget('word', relation.getAttribute('Target') || '');
+    targetsByRelationship.set(relation.getAttribute('Id') || '', target);
+  }
+  const imageIndexByRelationship = new Map<string, number>();
+  const imageAssets: EmbeddedImage[] = [];
+  const blips = Array.from(doc.getElementsByTagName('*')).filter((el) => el.localName === 'blip');
+  for (const blip of blips) {
+    const relationshipId = blip.getAttribute('r:embed') || blip.getAttribute('embed') || '';
+    if (!relationshipId || imageIndexByRelationship.has(relationshipId)) continue;
+    const target = targetsByRelationship.get(relationshipId);
+    const imageBytes = target ? entries.get(target) : null;
+    if (!target || !imageBytes) continue;
+    const imageIndex = imageAssets.length + 1;
+    imageIndexByRelationship.set(relationshipId, imageIndex);
+    imageAssets.push(await compressImageAsset(
+      `${file.name} — Rasm ${imageIndex}`,
+      mimeTypeForImagePath(target),
+      imageBytes
+    ));
+  }
   const body = Array.from(doc.getElementsByTagName('*')).find((el) => el.localName === 'body');
   if (!body) throw new Error('Word hujjatini o‘qib bo‘lmadi.');
 
   const lines: string[] = [];
   for (const el of Array.from(body.children)) {
     if (el.localName === 'p') {
-      const txt = readWordParagraph(el).trimEnd();
+      const txt = readWordParagraph(el, imageIndexByRelationship).trimEnd();
       if (txt.trim()) lines.push(txt);
     } else if (el.localName === 'tbl') {
       const rows: string[][] = [];
@@ -224,7 +371,7 @@ async function extractDocxText(file: File): Promise<string> {
           .map((tc) =>
             Array.from(tc.children)
               .filter((c) => c.localName === 'p')
-              .map((p) => readWordParagraph(p).trim())
+              .map((p) => readWordParagraph(p, imageIndexByRelationship).trim())
               .filter(Boolean)
               .join(' ')
               .replace(/\|/g, '/')
@@ -246,7 +393,83 @@ async function extractDocxText(file: File): Promise<string> {
   }
   const result = lines.join('\n').trim();
   if (!result) throw new Error('Word hujjati bo‘sh yoki faqat rasmlardan iborat (rasmli hujjatni PDF qilib yuklang).');
-  return result;
+  return { text: result, imageAssets: validateImageAssets(imageAssets) };
+}
+
+async function extractSpreadsheetImages(
+  file: File,
+  entries: Map<string, Uint8Array>,
+  sheetNames: string[]
+): Promise<EmbeddedImage[]> {
+  const decoder = new TextDecoder('utf-8');
+  const parseXml = (path: string) => {
+    const bytes = entries.get(path);
+    return bytes ? new DOMParser().parseFromString(decoder.decode(bytes), 'application/xml') : null;
+  };
+  const relationshipPath = (path: string) => {
+    const parts = path.split('/');
+    const filename = parts.pop() || '';
+    return [...parts, '_rels', `${filename}.rels`].join('/');
+  };
+  const relationships = (path: string) => {
+    const document = parseXml(path);
+    return new Map(
+      Array.from(document?.getElementsByTagName('*') || [])
+        .filter((element) => element.localName === 'Relationship')
+        .map((element) => [element.getAttribute('Id') || '', element.getAttribute('Target') || ''])
+    );
+  };
+
+  const workbook = parseXml('xl/workbook.xml');
+  const workbookRels = relationships('xl/_rels/workbook.xml.rels');
+  const sheetPaths = new Map<string, string>();
+  for (const sheet of Array.from(workbook?.getElementsByTagName('*') || [])) {
+    if (sheet.localName !== 'sheet') continue;
+    const relId = sheet.getAttribute('r:id') || sheet.getAttribute('id') || '';
+    const target = workbookRels.get(relId);
+    if (target) sheetPaths.set(sheet.getAttribute('name') || '', resolveArchiveTarget('xl', target));
+  }
+
+  const images: EmbeddedImage[] = [];
+  for (const sheetName of sheetNames) {
+    const sheetPath = sheetPaths.get(sheetName);
+    if (!sheetPath) continue;
+    const sheetRels = relationships(relationshipPath(sheetPath));
+    const sheetDocument = parseXml(sheetPath);
+    const drawingRelationId = Array.from(sheetDocument?.getElementsByTagName('*') || [])
+      .find((element) => element.localName === 'drawing')
+      ?.getAttribute('r:id');
+    const drawingTarget = drawingRelationId ? sheetRels.get(drawingRelationId) : null;
+    if (!drawingTarget) continue;
+
+    const drawingPath = resolveArchiveTarget(sheetPath.split('/').slice(0, -1).join('/'), drawingTarget);
+    const drawingRels = relationships(relationshipPath(drawingPath));
+    const drawing = parseXml(drawingPath);
+    for (const anchor of Array.from(drawing?.getElementsByTagName('*') || [])) {
+      if (anchor.localName !== 'oneCellAnchor' && anchor.localName !== 'twoCellAnchor' && anchor.localName !== 'absoluteAnchor') continue;
+      const picture = Array.from(anchor.getElementsByTagName('*')).find((element) => element.localName === 'pic');
+      if (!picture) continue;
+      const blip = Array.from(picture.getElementsByTagName('*')).find((element) => element.localName === 'blip');
+      const relId = blip?.getAttribute('r:embed') || blip?.getAttribute('embed') || '';
+      const mediaTarget = drawingRels.get(relId);
+      if (!mediaTarget) continue;
+      const mediaPath = resolveArchiveTarget(drawingPath.split('/').slice(0, -1).join('/'), mediaTarget);
+      const mediaBytes = entries.get(mediaPath);
+      if (!mediaBytes) continue;
+
+      const from = Array.from(anchor.children).find((element) => element.localName === 'from');
+      const row = from && Array.from(from.children).find((element) => element.localName === 'row')?.textContent;
+      const col = from && Array.from(from.children).find((element) => element.localName === 'col')?.textContent;
+      const imageNumber = images.length + 1;
+      images.push(await compressImageAsset(
+        `${file.name} — ${sheetName}, ${row && col ? `qator ${Number(row) + 1}, ustun ${Number(col) + 1}` : `rasm ${imageNumber}`}`,
+        mimeTypeForImagePath(mediaPath),
+        mediaBytes
+      ));
+    }
+  }
+
+  return validateImageAssets(images);
 }
 
 export default function GeminiChat() {
@@ -375,13 +598,13 @@ export default function GeminiChat() {
     };
   };
 
-  const attachTextContent = async (name: string, text: string) => {
+  const attachTextContent = async (name: string, text: string, imageAssets: EmbeddedImage[] = []) => {
     const textBytes = new Blob([text], { type: 'text/plain;charset=utf-8' });
     if (textBytes.size <= TEXT_INLINE_LIMIT) {
-      setAttachedFile({ name, size: textBytes.size, mimeType: 'text/plain', data: text, isText: true });
+      setAttachedFile({ name, size: textBytes.size, mimeType: 'text/plain', data: text, isText: true, imageAssets });
     } else {
       const uploaded = await uploadLargeViaSupabase(textBytes, `${name}.txt`, 'text/plain');
-      setAttachedFile({ ...uploaded, name });
+      setAttachedFile({ ...uploaded, name, imageAssets });
     }
   };
 
@@ -402,9 +625,19 @@ export default function GeminiChat() {
         return;
       }
 
+      if (lower.endsWith('.pdf')) {
+        const imageAssets = await renderPdfPages(file);
+        const mimeType = 'application/pdf';
+        const attached = file.size > PDF_INLINE_LIMIT
+          ? await uploadLargeViaSupabase(file, file.name, mimeType)
+          : { name: file.name, size: file.size, mimeType, data: await blobToBase64(file), isText: false };
+        setAttachedFile({ ...attached, imageAssets });
+        return;
+      }
+
       if (lower.endsWith('.docx')) {
-        const text = await extractDocxText(file);
-        await attachTextContent(file.name, text);
+        const extracted = await extractDocx(file);
+        await attachTextContent(file.name, extracted.text, extracted.imageAssets);
         return;
       }
 
@@ -415,11 +648,33 @@ export default function GeminiChat() {
       if (/\.(xlsx|xls|ods)$/i.test(lower)) {
         const buf = await file.arrayBuffer();
         const wb = XLSX.read(buf, { type: 'array' });
+        const imageEntries = /\.(xlsx|ods)$/i.test(lower)
+          ? await unzipEntries(file)
+          : new Map<string, Uint8Array>();
+        const imageAssets = lower.endsWith('.xlsx')
+          ? await extractSpreadsheetImages(file, imageEntries, wb.SheetNames)
+          : await Promise.all([...imageEntries.entries()]
+            .filter(([path]) => /^Pictures\//i.test(path) && /\.(png|jpe?g|webp|gif)$/i.test(path))
+            .map(([path, bytes], index) => compressImageAsset(
+              `${file.name} — Rasm ${index + 1}`,
+              mimeTypeForImagePath(path),
+              bytes
+            )));
+        validateImageAssets(imageAssets);
         const text = wb.SheetNames.map((name) => {
-          const csv = XLSX.utils.sheet_to_csv(wb.Sheets[name]);
-          return `--- Varaq: ${name} ---\n${csv}`;
+          const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1, raw: false, defval: '' });
+          const cols = Math.max(0, ...rows.map((row) => row.length));
+          const markdown = rows.map((row) => {
+            const cells = Array.from({ length: cols }, (_, i) => String(row[i] ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>'));
+            return `| ${cells.join(' | ')} |`;
+          });
+          if (markdown.length > 1) markdown.splice(1, 0, `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`);
+          return `--- Varaq: ${name} ---\n${markdown.join('\n')}`;
         }).join('\n\n');
-        await attachTextContent(file.name, text);
+        const imageNotes = imageAssets.length
+          ? `\n\n--- O‘rnatilgan rasmlar ---\n${imageAssets.map((image, index) => `[RASM ${index + 1}] ${image.name}`).join('\n')}`
+          : '';
+        await attachTextContent(file.name, `${text}${imageNotes}`, imageAssets);
         return;
       }
 
@@ -731,7 +986,7 @@ export default function GeminiChat() {
             {uploading
               ? `⏳ ${uploadStatus}`
               : attachedFile
-                ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})`
+                ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})${attachedFile.imageAssets?.length ? ` · ${attachedFile.imageAssets.length} rasm` : ''}`
                 : `📎 Davomiy suhbat fayli: ${conversationFile?.name}`}
           </span>
           {!uploading && (attachedFile || conversationFile) && (

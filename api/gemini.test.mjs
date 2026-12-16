@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import handler, {
   createConfirmationToken,
   MODELS,
@@ -196,6 +197,9 @@ test('an explicitly requested PDF import is passed to Gemini and adds extracted 
                   reply: 'PDFdagi birinchi variantni ajratdim.',
                   questions: [{
                     savol: 'Suvning formulasi qaysi?',
+                    rasm_url: 'USE_UPLOADED_IMAGE_1',
+                    image_asset_index: 1,
+                    image_crop: { left: 0.25, top: 0.25, width: 0.5, height: 0.5 },
                     savol_formati: 'yopiq',
                     variant_a: 'H2O',
                     variant_b: 'CO2',
@@ -233,18 +237,35 @@ test('an explicitly requested PDF import is passed to Gemini and adds extracted 
     status(code) { this.statusCode = code; return this; },
     json(body) { this.body = body; return this; }
   };
+  const pageImage = await sharp({
+    create: { width: 20, height: 10, channels: 3, background: { r: 0, g: 100, b: 200 } }
+  }).png().toBuffer();
   await handler({
     method: 'POST',
     body: {
       prompt: 'PDFdagi 1-variant savollarini bazaga qo‘sh',
       adminPin: '1234',
-      file: { name: 'kimyo.pdf', mimeType: 'application/pdf', data: 'cGRm', isText: false }
+      file: {
+        name: 'kimyo.pdf',
+        mimeType: 'application/pdf',
+        data: 'cGRm',
+        isText: false,
+        imageAssets: [{
+          name: 'kimyo.pdf — PDF 1-sahifa',
+          mimeType: 'image/png',
+          data: pageImage.toString('base64'),
+          sourcePage: 1
+        }]
+      }
     }
   }, res);
 
   const parts = geminiPayload.contents.at(-1).parts;
   assert.ok(parts.some((part) => part.inlineData?.mimeType === 'application/pdf'));
+  assert.ok(parts.some((part) => part.inlineData?.mimeType === 'image/png'));
   assert.match(geminiPayload.systemInstruction.parts[0].text, /bu aniq ruxsatdir/);
+  assert.match(geminiPayload.systemInstruction.parts[0].text, /image_crop/);
   assert.equal(insertedQuestions.length, 1);
+  assert.match(insertedQuestions[0].rasm_url, /^data:image\/jpeg;base64,/);
   assert.match(res.body.reply, /1 ta savol bazaga qo‘shildi/);
 });
