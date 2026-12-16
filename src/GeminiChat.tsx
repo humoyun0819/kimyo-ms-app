@@ -194,10 +194,11 @@ async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
       if (method === 0) entries.set(name, compressed);
       else if (method === 8) {
         const stream = new DecompressionStream('deflate-raw');
+        const decompressed = new Response(stream.readable).arrayBuffer();
         const writer = stream.writable.getWriter();
         await writer.write(compressed);
         await writer.close();
-        entries.set(name, new Uint8Array(await new Response(stream.readable).arrayBuffer()));
+        entries.set(name, new Uint8Array(await decompressed));
       }
     }
 
