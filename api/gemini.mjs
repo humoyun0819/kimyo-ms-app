@@ -22,8 +22,6 @@ const CONFIRMATION_ACTIONS = new Set([
   'change_pin'
 ]);
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
-const MAX_IMAGE_ASSETS = 40;
-const MAX_IMAGE_ASSET_BYTES = 3 * 1024 * 1024;
 
 const ADMIN_ACTION_TOOL = {
   functionDeclarations: [{
@@ -486,10 +484,6 @@ export default async function handler(req, res) {
     let textPrompt = prompt;
     let uploadedImageDataUrl = null;
     const imageAssets = Array.isArray(file?.imageAssets) ? file.imageAssets : [];
-    if (imageAssets.length > MAX_IMAGE_ASSETS) {
-      return res.status(413).json({ error: `Bir fayldagi rasmlar soni ${MAX_IMAGE_ASSETS} tadan oshmasligi kerak.` });
-    }
-    let imageAssetBytes = 0;
     for (const asset of imageAssets) {
       if (
         !asset ||
@@ -498,10 +492,6 @@ export default async function handler(req, res) {
       ) {
         return res.status(400).json({ error: 'Fayldagi rasm ma’lumotlari noto‘g‘ri.' });
       }
-      imageAssetBytes += asset.data.length;
-    }
-    if (imageAssetBytes > MAX_IMAGE_ASSET_BYTES) {
-      return res.status(413).json({ error: 'Fayldagi rasmlar jami 3 MB dan katta. Faylni kichikroq bo‘laklarga ajrating.' });
     }
     const safeImageAssets = imageAssets.map((asset) => ({
       name: String(asset.name || 'Fayldagi rasm').slice(0, 120),

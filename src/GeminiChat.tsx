@@ -40,11 +40,7 @@ const MEMORY_KEY = 'kimyo-admin-memory';
 const INLINE_LIMIT = 3 * 1024 * 1024;
 const TEXT_INLINE_LIMIT = 2.5 * 1024 * 1024;
 const PDF_INLINE_LIMIT = 512 * 1024;
-const PDF_VISUALS_LIMIT = 2.5 * 1024 * 1024;
 const PDF_PAGE_RENDER_MAX = 1200;
-const PDF_MAX_PAGES = 40;
-const MAX_FILE_IMAGE_ASSETS = 40;
-const MAX_FILE_IMAGE_BYTES = 2.5 * 1024 * 1024;
 
 const STUDENT_WELCOME: Message = {
   sender: 'ai',
@@ -146,17 +142,6 @@ async function compressImageAsset(name: string, mimeType: string, bytes: Uint8Ar
   return { name, mimeType: compressed.mimeType, data: compressed.data };
 }
 
-function validateImageAssets(images: EmbeddedImage[]): EmbeddedImage[] {
-  if (images.length > MAX_FILE_IMAGE_ASSETS) {
-    throw new Error(`Faylda ${images.length} ta rasm bor. Rasmlarni to‘liq qo‘shish uchun faylni ${MAX_FILE_IMAGE_ASSETS} tadan kam rasmli bo‘laklarga ajrating.`);
-  }
-  const totalSize = images.reduce((sum, image) => sum + image.data.length, 0);
-  if (totalSize > MAX_FILE_IMAGE_BYTES) {
-    throw new Error('Fayldagi siqilgan rasmlar jami 2.5 MB dan katta. Faylni kichikroq bo‘laklarga ajrating.');
-  }
-  return images;
-}
-
 async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -247,11 +232,7 @@ async function renderPdfPages(file: File): Promise<EmbeddedImage[]> {
   ]);
   pdfjsLib.GlobalWorkerOptions.workerSrc = worker.default;
   const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-  if (pdf.numPages > PDF_MAX_PAGES) {
-    throw new Error(`PDF ${pdf.numPages} sahifadan iborat. Rasm/jadvallarni to‘liq saqlash uchun uni ${PDF_MAX_PAGES} sahifadan kichik bo‘laklarga ajrating.`);
-  }
   const images: EmbeddedImage[] = [];
-  let totalSize = 0;
 
   for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
     const page = await pdf.getPage(pageNumber);
@@ -268,10 +249,6 @@ async function renderPdfPages(file: File): Promise<EmbeddedImage[]> {
       canvas.toBlob((result) => result ? resolve(result) : reject(new Error('PDF sahifasi rasm sifatida saqlanmadi.')), 'image/jpeg', 0.78);
     });
     const data = await blobToBase64(blob);
-    totalSize += data.length;
-    if (totalSize > PDF_VISUALS_LIMIT) {
-      throw new Error('PDF sahifalaridagi rasmlar hajmi katta. Faylni kichikroq PDF bo‘laklariga ajratib yuboring.');
-    }
     images.push({
       name: `${file.name} — PDF ${pageNumber}-sahifa`,
       mimeType: 'image/jpeg',
@@ -393,7 +370,7 @@ async function extractDocx(file: File): Promise<{ text: string; imageAssets: Emb
   }
   const result = lines.join('\n').trim();
   if (!result) throw new Error('Word hujjati bo‘sh yoki faqat rasmlardan iborat (rasmli hujjatni PDF qilib yuklang).');
-  return { text: result, imageAssets: validateImageAssets(imageAssets) };
+  return { text: result, imageAssets };
 }
 
 async function extractSpreadsheetImages(
@@ -469,7 +446,7 @@ async function extractSpreadsheetImages(
     }
   }
 
-  return validateImageAssets(images);
+  return images;
 }
 
 export default function GeminiChat() {
@@ -660,7 +637,6 @@ export default function GeminiChat() {
               mimeTypeForImagePath(path),
               bytes
             )));
-        validateImageAssets(imageAssets);
         const text = wb.SheetNames.map((name) => {
           const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1, raw: false, defval: '' });
           const cols = Math.max(0, ...rows.map((row) => row.length));
