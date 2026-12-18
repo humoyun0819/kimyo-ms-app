@@ -49,7 +49,7 @@ const STUDENT_WELCOME: Message = {
 
 const ADMIN_WELCOME: Message = {
   sender: 'ai',
-  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Word (.docx), PDF, Excel, rasm, CSV yoki istalgan boshqa fayllarni yuklab, buyruqlaringizni berishingiz mumkin.'
+  text: 'Assalomu alaykum, ustoz! Men Gemini Yordamchiman. Word (.docx), PDF, Excel, ZIP, rasm, CSV yoki istalgan boshqa fayllarni yuklab, buyruqlaringizni berishingiz mumkin.'
 };
 
 function loadList<T>(key: string, fallback: T[]): T[] {
@@ -142,7 +142,7 @@ async function compressImageAsset(name: string, mimeType: string, bytes: Uint8Ar
   return { name, mimeType: compressed.mimeType, data: compressed.data };
 }
 
-async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
+async function unzipEntries(file: File, includeAll = false): Promise<Map<string, Uint8Array>> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
@@ -170,7 +170,7 @@ async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
     const localOffset = view.getUint32(pos + 42, true);
     const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
 
-    const neededEntry =
+    const neededEntry = includeAll ||
       name === 'word/document.xml' ||
       name === 'word/_rels/document.xml.rels' ||
       /^word\/media\//i.test(name) ||
@@ -205,6 +205,37 @@ async function unzipEntries(file: File): Promise<Map<string, Uint8Array>> {
     pos += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
+}
+
+async function extractSupportedZipFile(file: File): Promise<File> {
+  const entries = await unzipEntries(file, true);
+  const supported = Array.from(entries.entries()).filter(([name]) =>
+    !/(^|\/)(__macosx)\//i.test(name) &&
+    /\.(docx|pdf|xlsx|xls|ods|txt|csv|md|json|html?|xml|png|jpe?g|webp|gif)$/i.test(name)
+  );
+  if (!supported.length) {
+    throw new Error('ZIP ichida Word (.docx), PDF, Excel, matn yoki rasm fayli topilmadi.');
+  }
+
+  supported.sort((a, b) => {
+    const priority = (name: string) => {
+      if (/\.docx$/i.test(name)) return 0;
+      if (/\.pdf$/i.test(name)) return 1;
+      if (/\.(xlsx|xls|ods)$/i.test(name)) return 2;
+      if (/\.(png|jpe?g|webp|gif)$/i.test(name)) return 3;
+      return 4;
+    };
+    return priority(a[0]) - priority(b[0]);
+  });
+
+  if (supported.length > 1) {
+    throw new Error(`ZIP ichida ${supported.length} ta ishlatiladigan fayl bor. Hozircha bir ZIP ichidan bittadan fayl yuboring.`);
+  }
+
+  const [name, bytes] = supported[0];
+  const baseName = name.split('/').filter(Boolean).pop() || name;
+  const blob = new Blob([bytes], { type: guessMimeType(new File([bytes], baseName)) });
+  return new File([blob], baseName, { type: blob.type });
 }
 
 function mimeTypeForImagePath(path: string): string {
@@ -590,6 +621,13 @@ export default function GeminiChat() {
     setUploadStatus('Fayl tayyorlanmoqda...');
     try {
       const lower = file.name.toLowerCase();
+
+      if (lower.endsWith('.zip')) {
+        setUploadStatus('ZIP ichidagi fayl topilmoqda...');
+        const innerFile = await extractSupportedZipFile(file);
+        await processFile(innerFile);
+        return;
+      }
 
       if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(lower)) {
         const compressed = await compressImageToBase64(file);
