@@ -734,18 +734,14 @@ export default function GeminiChat() {
 
   const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
     if (!isAdmin || uploading || loading) return;
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file') {
-        const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          void processFile(file);
-          return;
-        }
-      }
-    }
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+    const file = clipboard.files[0] || Array.from(clipboard.items)
+      .find((item) => item.kind === 'file')
+      ?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    void processFile(file);
   };
 
   const sendMessage = async () => {
@@ -1047,7 +1043,7 @@ export default function GeminiChat() {
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={loading || uploading}
-              title="Fayl yuklash"
+              title="Fayl tanlash yoki Ctrl+V bilan joylash"
               style={{
                 background: '#f1f5f9',
                 border: '1px solid #cbd5e1',
@@ -1068,7 +1064,7 @@ export default function GeminiChat() {
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           disabled={loading || uploading}
-          placeholder={isAdmin ? 'Buyruq yozing...' : 'Kimyodan savol yozing...'}
+          placeholder={isAdmin ? 'Buyruq yozing yoki faylni Ctrl+V bilan joylang...' : 'Kimyodan savol yozing...'}
           style={{
             flex: 1,
             padding: '9px 12px',
