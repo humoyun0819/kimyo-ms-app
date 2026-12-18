@@ -9,7 +9,12 @@ import handler, {
 } from './gemini.mjs';
 
 test('uses the Gemini models recommended by the API error', () => {
-  assert.deepEqual(MODELS, ['gemini-3.5-flash-lite', 'gemini-3.5-flash']);
+  assert.deepEqual(MODELS, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash'
+  ]);
 });
 
 test('confirmation tokens are signed, expire, and are tied to the admin PIN', () => {

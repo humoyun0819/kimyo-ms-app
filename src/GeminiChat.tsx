@@ -997,8 +997,8 @@ export default function GeminiChat() {
             {uploading
               ? `⏳ ${uploadStatus}`
               : attachedFile
-                ? `📎 ${attachedFile.name} (${formatSize(attachedFile.size)})${attachedFile.imageAssets?.length ? ` · ${attachedFile.imageAssets.length} rasm` : ''}`
-                : `📎 Davomiy suhbat fayli: ${conversationFile?.name}`}
+                ? `✅ Fayl biriktirildi: ${attachedFile.name} (${formatSize(attachedFile.size)})${attachedFile.imageAssets?.length ? ` · ${attachedFile.imageAssets.length} rasm` : ''} — yuborishga tayyor`
+                : `📎 Davomiy suhbat fayli: ${conversationFile?.name} — yuborishga tayyor`}
           </span>
           {!uploading && (attachedFile || conversationFile) && (
             <button
