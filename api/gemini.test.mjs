@@ -274,3 +274,103 @@ test('an explicitly requested PDF import is passed to Gemini and adds extracted 
   assert.match(insertedQuestions[0].rasm_url, /^data:image\/jpeg;base64,/);
   assert.match(res.body.reply, /1 ta savol bazaga qo‘shildi/);
 });
+
+test('continues question imports in batches until all questions fit', async (t) => {
+  const previousEnv = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY
+  };
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-api-key';
+  process.env.SUPABASE_URL = 'https://supabase.example';
+  process.env.SUPABASE_ANON_KEY = 'test-supabase-key';
+
+  const makeQuestions = (start, end) => Array.from({ length: end - start + 1 }, (_, index) => ({
+    savol: `Savol ${start + index}`,
+    savol_formati: 'ochiq',
+    togri_javob: `Javob ${start + index}`
+  }));
+  const batches = [
+    makeQuestions(1, 10),
+    makeQuestions(11, 20),
+    makeQuestions(21, 30),
+    makeQuestions(31, 40),
+    makeQuestions(41, 43)
+  ];
+  let modelCall = 0;
+  let insertedQuestions;
+  let continuationPrompt = '';
+  let continuationResponse = null;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target.endsWith('/rpc/check_admin_pin')) {
+      return new Response('true', { status: 200 });
+    }
+    if (target.includes('generativelanguage.googleapis.com')) {
+      const payload = JSON.parse(options.body);
+      if (modelCall > 0) {
+        const lastTurn = payload.contents.at(-1);
+        continuationResponse = lastTurn.parts.find((part) => part.functionResponse)?.functionResponse;
+        continuationPrompt = lastTurn.parts.find((part) => part.text)?.text || '';
+      }
+      assert.equal(payload.generationConfig.maxOutputTokens, 65536);
+      const questions = batches[modelCall++];
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              functionCall: {
+                name: 'admin_action',
+                args: {
+                  action: 'add_questions',
+                  reply: 'Savollarni qo‘shyapman.',
+                  questions
+                }
+              }
+            }]
+          }
+        }]
+      }), { status: 200 });
+    }
+    if (target.endsWith('/rest/v1/questions') && options.method === 'POST') {
+      insertedQuestions = JSON.parse(options.body);
+      return new Response(JSON.stringify(insertedQuestions.map((question, index) => ({ ...question, id: index + 1 }))), {
+        status: 201
+      });
+    }
+    throw new Error(`Unexpected request: ${options.method || 'GET'} ${target}`);
+  };
+
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const res = {
+    statusCode: 200,
+    body: null,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; }
+  };
+  await handler({
+    method: 'POST',
+    body: {
+      prompt: 'Hujjatdagi barcha savollarni bazaga qo‘sh',
+      adminPin: '1234',
+      file: { name: 'savollar.txt', mimeType: 'text/plain', data: '43 ta savol', isText: true }
+    }
+  }, res);
+
+  assert.equal(modelCall, 5);
+  assert.equal(continuationResponse?.name, 'admin_action');
+  assert.match(continuationPrompt, /savollarni takrorlama/);
+  assert.equal(insertedQuestions.length, 43);
+  assert.match(insertedQuestions[0].savol, /^Savol 1$/);
+  assert.match(insertedQuestions.at(-1).savol, /^Savol 43$/);
+  assert.match(res.body.reply, /43 ta savol bazaga qo‘shildi/);
+  assert.doesNotMatch(res.body.reply, /⚠️/);
+});
