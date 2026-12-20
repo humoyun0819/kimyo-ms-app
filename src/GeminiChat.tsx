@@ -42,6 +42,51 @@ const TEXT_INLINE_LIMIT = 2.5 * 1024 * 1024;
 const PDF_INLINE_LIMIT = 512 * 1024;
 const PDF_PAGE_RENDER_MAX = 1200;
 
+export async function uploadLargeFileToGemini(
+  blob: Blob,
+  name: string,
+  mimeType: string,
+  adminPin: string
+): Promise<{ fileUri: string; mimeType: string }> {
+  if (!SB_URL || !SB_KEY) {
+    throw new Error('Katta fayllarni yuklash uchun Supabase ulangan bo‘lishi kerak.');
+  }
+
+  const ext = (name.split('.').pop() || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'bin';
+  const storagePath = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const sbRes = await fetch(`${SB_URL}/storage/v1/object/ai-uploads/${storagePath}`, {
+    method: 'POST',
+    headers: {
+      apikey: SB_KEY,
+      Authorization: `Bearer ${SB_KEY}`,
+      'Content-Type': mimeType || 'application/octet-stream',
+      'x-upsert': 'true'
+    },
+    body: blob
+  });
+
+  if (!sbRes.ok) {
+    const errText = await sbRes.text();
+    if (/bucket not found|not found/i.test(errText)) {
+      throw new Error('Supabase’da "ai-uploads" ombori topilmadi — SQL Editor’da avvalgi buyruqni ishga tushiring.');
+    }
+    throw new Error(`Ombor xatosi (${sbRes.status}): ${errText.slice(0, 140)}`);
+  }
+
+  const trRes = await fetch('/api/gemini', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'transfer_to_google', adminPin, storagePath, fileName: name, mimeType })
+  });
+  const trText = await trRes.text();
+  let trData: { fileUri?: string; mimeType?: string; error?: string } = {};
+  try { trData = JSON.parse(trText); } catch { throw new Error(`Server xatosi (${trRes.status}): ${trText.slice(0, 140)}`); }
+  if (!trRes.ok || !trData.fileUri) {
+    throw new Error(trData.error || 'Faylni Google AI ga o‘tkazib bo‘lmadi.');
+  }
+  return { fileUri: trData.fileUri, mimeType: trData.mimeType || mimeType };
+}
+
 const STUDENT_WELCOME: Message = {
   sender: 'ai',
   text: 'Assalomu alaykum! Men KIMYO MS sun’iy intellekt ustoziman. Kimyodan istalgan savolingizni yozing!'
@@ -97,7 +142,7 @@ function guessMimeType(file: File): string {
   return map[ext] || 'application/octet-stream';
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
+export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -142,7 +187,7 @@ async function compressImageAsset(name: string, mimeType: string, bytes: Uint8Ar
   return { name, mimeType: compressed.mimeType, data: compressed.data };
 }
 
-async function unzipEntries(file: File, includeAll = false): Promise<Map<string, Uint8Array>> {
+export async function unzipEntries(file: File, includeAll = false): Promise<Map<string, Uint8Array>> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
@@ -234,7 +279,9 @@ async function extractSupportedZipFile(file: File): Promise<File> {
 
   const [name, bytes] = supported[0];
   const baseName = name.split('/').filter(Boolean).pop() || name;
-  const blob = new Blob([bytes], { type: guessMimeType(new File([bytes], baseName)) });
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  const blob = new Blob([buffer], { type: guessMimeType(new File([buffer], baseName)) });
   return new File([blob], baseName, { type: blob.type });
 }
 
@@ -294,6 +341,24 @@ async function renderPdfPages(file: File): Promise<EmbeddedImage[]> {
   return images;
 }
 
+export async function extractPdfText(file: File): Promise<string> {
+  const [pdfjsLib, worker] = await Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+  ]);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = worker.default;
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const pages: string[] = [];
+
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+    const page = await pdf.getPage(pageNumber);
+    const content = await page.getTextContent();
+    pages.push(content.items.map((item) => 'str' in item ? item.str : '').join(' '));
+  }
+
+  return pages.join('\n');
+}
+
 function readWordParagraph(pEl: Element, imageIndexByRelationship: Map<string, number> = new Map()): string {
   const parts: string[] = [];
   const walk = (node: Element) => {
@@ -331,7 +396,7 @@ function readWordParagraph(pEl: Element, imageIndexByRelationship: Map<string, n
   return parts.join('');
 }
 
-async function extractDocx(file: File): Promise<{ text: string; imageAssets: EmbeddedImage[] }> {
+export async function extractDocx(file: File): Promise<{ text: string; imageAssets: EmbeddedImage[] }> {
   const entries = await unzipEntries(file);
   const xmlBytes = entries.get('word/document.xml');
   if (!xmlBytes) throw new Error('Word (.docx) fayli ichidan matn topilmadi.');
@@ -551,60 +616,10 @@ export default function GeminiChat() {
   };
 
   const uploadLargeViaSupabase = async (blob: Blob, name: string, mimeType: string): Promise<AttachedFile> => {
-    if (!SB_URL || !SB_KEY) {
-      throw new Error('Katta fayllarni (3 MB+) yuklash uchun Supabase ulangan bo‘lishi kerak.');
-    }
-
-    const ext = (name.split('.').pop() || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'bin';
-    const storagePath = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-
     setUploadStatus(`Fayl yuklanmoqda (${formatSize(blob.size)})...`);
-    const sbRes = await fetch(`${SB_URL}/storage/v1/object/ai-uploads/${storagePath}`, {
-      method: 'POST',
-      headers: {
-        apikey: SB_KEY,
-        Authorization: `Bearer ${SB_KEY}`,
-        'Content-Type': mimeType || 'application/octet-stream',
-        'x-upsert': 'true'
-      },
-      body: blob
-    });
-
-    if (!sbRes.ok) {
-      const errText = await sbRes.text();
-      if (/bucket not found|not found/i.test(errText)) {
-        throw new Error('Supabase’da "ai-uploads" ombori topilmadi — SQL Editor’da avvalgi buyruqni ishga tushiring.');
-      }
-      throw new Error(`Ombor xatosi (${sbRes.status}): ${errText.slice(0, 140)}`);
-    }
-
     setUploadStatus('Fayl Google AI ga o‘tkazilmoqda...');
-    const trRes = await fetch('/api/gemini', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'transfer_to_google',
-        adminPin,
-        storagePath,
-        fileName: name,
-        mimeType
-      })
-    });
-
-    const trText = await trRes.text();
-    let trData: { fileUri?: string; mimeType?: string; error?: string } = {};
-    try { trData = JSON.parse(trText); } catch { throw new Error(`Server xatosi (${trRes.status}): ${trText.slice(0, 140)}`); }
-    if (!trRes.ok || !trData.fileUri) {
-      throw new Error(trData.error || 'Faylni Google AI ga o‘tkazib bo‘lmadi.');
-    }
-
-    return {
-      name,
-      size: blob.size,
-      mimeType: trData.mimeType || mimeType,
-      fileUri: trData.fileUri,
-      isFileApi: true
-    };
+    const uploaded = await uploadLargeFileToGemini(blob, name, mimeType, adminPin);
+    return { name, size: blob.size, ...uploaded, isFileApi: true };
   };
 
   const attachTextContent = async (name: string, text: string, imageAssets: EmbeddedImage[] = []) => {

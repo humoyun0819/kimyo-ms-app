@@ -227,12 +227,35 @@ function matchFromList(value, list, fallback) {
   return list.find((item) => normKey(item) === n) || fallback;
 }
 
+function normalizeMatchingAnswer(value) {
+  const answer = String(value ?? '').toUpperCase();
+  const pairs = [...answer.matchAll(/([1-3])\s*[-–—:=)→>]+\s*([A-F])/g)];
+  if (pairs.length === 3) {
+    const matches = [];
+    for (const [, number, letter] of pairs) {
+      const index = Number(number) - 1;
+      if (matches[index]) return answer.trim();
+      matches[index] = letter;
+    }
+    if (matches.filter(Boolean).length === 3) {
+      return matches.map((letter, index) => `${index + 1}-${letter}`).join(',');
+    }
+  }
+  const letters = answer.replace(/[^A-F]/g, '');
+  if (letters.length === 3) {
+    return letters.split('').map((letter, index) => `${index + 1}-${letter}`).join(',');
+  }
+  return answer.trim();
+}
+
 async function normalizeDbQuestion(q, fallbackImage = null, imageAssets = []) {
   const format = FORMATS.includes(q.savol_formati) ? q.savol_formati : 'yopiq';
   let togri = String(q.togri_javob ?? '').trim();
   if (format === 'yopiq') {
     const m = togri.toUpperCase().match(/[A-D]/);
     togri = m ? m[0] : 'A';
+  } else if (format === 'moslashtirish') {
+    togri = normalizeMatchingAnswer(togri);
   } else if (format === 'yozma') {
     togri = '';
   }
@@ -582,6 +605,7 @@ Admin yuklangan fayldan savollarni ajratish, variantlardan boshlash yoki bazaga 
 Fayldagi jadvallarni Markdown jadval ko'rinishida to'liq va tahrirlanadigan qilib saqla. Har bir savolga tegishli rasmni uning savoliga biriktir: [HUJJAT RASMI N] dan foydalanib, rasm_url=USE_UPLOADED_IMAGE_N va image_asset_index=N yoz. PDF sahifa rasmlarida faqat diagramma yoki rasm joylashgan qismini aniqlab, image_crop ichida left, top, width, height ni sahifa kengligi/balandligiga nisbatan 0..1 oralig'ida ko'rsat; rasm matnli savolning o'zi bo'lsa butun qismini kes. Fayl ichidagi rasm/jadvalni chetda qoldirma; agar rasm savolga tegishliligini ishonchli aniqlab bo'lmasa, uni noto'g'ri savolga biriktirish o'rniga izohda ayt.
 Hujjatdagi barcha savollarni ajrat va bazaga qo'sh; fayldagi hech bir savolni qasddan qoldirma. add_questions chaqirig'ida ko'pi bilan ${IMPORT_BATCH_SIZE} ta savol qaytar. Agar savollar ko'p bo'lsa, keyingi xabarda tizim qolgan savollarni so'raydi: oldin qaytargan savollaringni takrorlamay, navbatdagi savollardan davom et. Hujjat tugagan bo'lsa, action=chat bilan tugaganini bildir.
 Rasm yoki jadvalni chetda qoldirma; matnni qisqartirma, variantlarni yo'qotma va savolning butun mazmunini saqla.
+Moslashtirish javobini bazaga mos ravishda bo‘shliqsiz "1-B,2-D,3-C" shaklida yoz.
 Kimyoviy formulalarni H2SO4, Fe3+, SO4^2-, MgSO4*7H2O, -> ko'rinishida yoz.
 Faqat ruxsat etilgan admin_action parametrlaridan foydalan.${memoryBlock}`;
 
