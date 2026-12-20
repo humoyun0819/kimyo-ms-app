@@ -9,6 +9,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, useContext, createContext } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
+import { blobToBase64, extractDocx, extractPdfText, unzipEntries, uploadLargeFileToGemini } from './GeminiChat';
 import {
   FlaskConical, Atom, Timer, Upload, Download, Search, Pencil, Trash2, Moon, Sun, GraduationCap, ShieldCheck,
   ChevronLeft, ChevronRight, CheckCircle2, XCircle, Database, Plus, Filter, X, Flag, Lightbulb, RotateCcw, Save,
@@ -453,17 +454,98 @@ function pickColumns(row) {
   for (const [col, aliases] of Object.entries(HEADER_ALIASES)) { const key = aliases.find((a) => map[a] !== undefined); out[col] = key ? map[key] : ''; }
   return out;
 }
-function rowsToQuestions(rows) {
-  const valid = [], errors = [];
+type ParsedQuestion = Extract<ReturnType<typeof normalizeQuestion>, { q: unknown }>['q'];
+type DirectImportAttachment = {
+  name: string;
+  mimeType: string;
+  data?: string;
+  fileUri?: string;
+  isText?: boolean;
+  isFileApi?: boolean;
+  imageAssets?: Array<{ name: string; mimeType: string; data: string; sourcePage?: number }>;
+};
+type ImportPreview = {
+  name: string;
+  valid: ParsedQuestion[];
+  errors: Array<{ row: number; msg: string }>;
+  warnings: number;
+  note: string | null;
+};
+type ImportProgress = { done: number; total: number; label: string };
+
+function rowsToQuestions(rows: Record<string, unknown>[]) {
+  const valid: ParsedQuestion[] = [], errors: Array<{ row: number; msg: string }> = [];
   let warnings = 0;
   rows.forEach((raw, i) => {
     const r = pickColumns(raw);
     if (!Object.values(r).some((x) => String(x ?? '').trim())) return;
     const res = normalizeQuestion(r);
     if (res.error) errors.push({ row: i + 2, msg: res.error });
-    else { valid.push(res.q); if (res.warn) warnings++; }
+    else if (res.q) { valid.push(res.q); if (res.warn) warnings++; }
   });
   return { valid, errors, warnings };
+}
+
+const IMPORT_FILE_LIMIT = 2 * 1024 * 1024;
+const IMPORT_FILE_TYPES = /\.(csv|txt|docx|pdf|xlsx|xls)$/i;
+const getErrorMessage = (error: unknown, fallback = 'Noma’lum xatolik') =>
+  error instanceof Error ? error.message : fallback;
+
+async function collectImportFiles(file: File): Promise<File[]> {
+  if (!/\.zip$/i.test(file.name)) {
+    if (!IMPORT_FILE_TYPES.test(file.name)) {
+      throw new Error('Qo‘llanadigan formatlar: .docx, .pdf, .zip, .xlsx, .xls, .csv va .txt. Eski .doc faylni .docx yoki PDF qilib saqlang.');
+    }
+    return [file];
+  }
+  const entries = await unzipEntries(file, true);
+  const supported = [...entries.entries()]
+    .filter(([path]) => !/(^|\/)(__macosx)\//i.test(path) && IMPORT_FILE_TYPES.test(path))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (!supported.length) {
+    throw new Error('ZIP ichida .docx, .pdf, .xlsx, .xls, .csv yoki .txt fayllari topilmadi.');
+  }
+  if (supported.length > 50) {
+    throw new Error(`ZIP ichida ${supported.length} ta mos fayl bor. Bir safarda ko‘pi bilan 50 ta fayl import qilinadi.`);
+  }
+  return supported.map(([path, bytes]) => {
+    const name = path.split('/').filter(Boolean).pop() || path;
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
+    return new File([buffer], name);
+  });
+}
+
+async function importFileText(file: File): Promise<{ text: string; imageAssets: Array<{ name: string; mimeType: string; data: string; sourcePage?: number }> }> {
+  if (/\.docx$/i.test(file.name)) return extractDocx(file);
+  if (/\.pdf$/i.test(file.name)) return { text: await extractPdfText(file), imageAssets: [] };
+  if (/\.xlsx?$/i.test(file.name)) {
+    const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const text = workbook.SheetNames.map((name) => {
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, raw: false, defval: '' });
+      return `Varaq: ${name}\n${rows.map((row) => row.map((cell) => String(cell ?? '')).join(' | ')).join('\n')}`;
+    }).join('\n\n');
+    return { text, imageAssets: [] };
+  }
+  return { text: await file.text(), imageAssets: [] };
+}
+
+async function directImportFile(file: File, adminPin: string): Promise<DirectImportAttachment> {
+  if (/\.pdf$/i.test(file.name)) {
+    if (file.size > IMPORT_FILE_LIMIT) {
+      const uploaded = await uploadLargeFileToGemini(file, file.name, 'application/pdf', adminPin);
+      return { name: file.name, ...uploaded, isFileApi: true };
+    }
+    return { name: file.name, mimeType: 'application/pdf', isText: false, data: await blobToBase64(file) };
+  }
+  const extracted = await importFileText(file);
+  return {
+    name: file.name,
+    mimeType: 'text/plain',
+    isText: true,
+    data: extracted.text,
+    imageAssets: extracted.imageAssets
+  };
 }
 
 /* =====================================================================
@@ -801,7 +883,7 @@ function useDebounced(value, ms) {
   useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
   return v;
 }
-const AppCtx = createContext({ openSimilar: () => {}, admin: false, notify: () => {}, bump: () => {} });
+const AppCtx = createContext({ openSimilar: () => {}, admin: false, notify: (_message: string, _type?: string) => {}, bump: () => {} });
 
 function downloadFile(filename, data, mime) {
   const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
@@ -1783,36 +1865,129 @@ function SmartImport({ stats }) {
 
 function ImportExport({ total, onReset, onClear }) {
   const { notify, bump } = useContext(AppCtx);
-  const [preview, setPreview] = useState(null);
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [sourceFiles, setSourceFiles] = useState<File[]>([]);
+  const [markMs, setMarkMs] = useState(false);
   const [reading, setReading] = useState(false);
-  const [progress, setProgress] = useState(null);
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [drag, setDrag] = useState(false);
-  const fileRef = useRef();
+  const fileRef = useRef<HTMLInputElement | null>(null);
   const busy = reading || !!progress;
-  const readFile = async (file) => {
+  const readFile = async (file: File | null) => {
     if (!file || busy) return;
     setReading(true);
-    try {
-      let rows;
-      if (/\.(csv|txt)$/i.test(file.name)) rows = parseCSV(new TextDecoder('utf-8').decode(await file.arrayBuffer()));
-      else if (/\.xlsx?$/i.test(file.name)) { const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' }); rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: false }); }
-      else throw new Error('Faqat .xlsx, .xls yoki .csv fayllar qabul qilinadi.');
-      setPreview({ name: file.name, ...rowsToQuestions(rows) });
-    } catch (e) { notify(e.message || 'Faylni o‘qib bo‘lmadi.', 'error'); }
-    setReading(false);
-    if (fileRef.current) fileRef.current.value = '';
-  };
-  const runImport = async (replace) => {
-    const items = preview.valid;
     setPreview(null);
+    setSourceFiles([]);
+    try {
+      const files = await collectImportFiles(file);
+      const rows: Record<string, unknown>[] = [];
+      const textDocuments = [];
+      let hasVisualDocuments = false;
+      for (const candidate of files) {
+        if (/\.csv$/i.test(candidate.name)) {
+          rows.push(...parseCSV(new TextDecoder('utf-8').decode(await candidate.arrayBuffer())));
+        } else if (/\.xlsx?$/i.test(candidate.name)) {
+          const workbook = XLSX.read(await candidate.arrayBuffer(), { type: 'array' });
+          for (const sheetName of workbook.SheetNames) {
+            rows.push(...XLSX.utils.sheet_to_json<Record<string, unknown>>(workbook.Sheets[sheetName], { defval: '', raw: false }));
+          }
+        } else {
+          const extracted = await importFileText(candidate);
+          if (/\.(docx|pdf)$/i.test(candidate.name)) hasVisualDocuments = true;
+          textDocuments.push({ name: candidate.name, text: extracted.text });
+        }
+      }
+      const tableQuestions = rowsToQuestions(rows);
+      const textResults = textDocuments.flatMap(({ name, text }) =>
+        classifyText(text).map((result, index) => ({ name, index, result }))
+      );
+      const textValid = textResults.flatMap(({ result }) => result.q ? [result.q] : []);
+      const textErrors = textResults.filter(({ result }) => result.error).map(({ name, index, result }) => ({
+        row: index + 1,
+        msg: `${name}: ${result.error}`
+      }));
+      const emptyDocuments = textDocuments.filter(({ text }) => !text.trim()).map(({ name }) => name);
+      const notes = [];
+      if (emptyDocuments.length) notes.push(`${emptyDocuments.join(', ')} faylidan matn olinmadi.`);
+      if (hasVisualDocuments) notes.push('Matnli oldindan ko‘rish rasm va skanlarni import qilmaydi; ularni saqlash uchun AI importdan foydalaning.');
+      setSourceFiles(files);
+      setPreview({
+        name: file.name,
+        valid: [...tableQuestions.valid, ...textValid],
+        errors: [...tableQuestions.errors, ...textErrors],
+        warnings: tableQuestions.warnings,
+        note: notes.length ? notes.join(' ') : null
+      });
+    } catch (e) { notify(getErrorMessage(e, 'Faylni o‘qib bo‘lmadi.'), 'error'); }
+    finally {
+      setReading(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+  const runImport = async (replace: boolean) => {
+    if (!preview) return;
+    const items = markMs ? preview.valid.map((question) => ({ ...question, ms: true })) : preview.valid;
+    setPreview(null);
+    setSourceFiles([]);
     try {
       if (replace) { setProgress({ done: 0, total: items.length, label: 'Eski baza tozalanmoqda' }); await repo.clear(); }
       await repo.insertMany(items, (done, all) => setProgress({ done, total: all, label: 'Yuklanmoqda' }));
       notify(`${fmtNum(items.length)} ta savol ${replace ? 'bilan baza almashtirildi' : 'bazaga qo‘shildi'}.`);
-    } catch (e) { notify(e.message + (e.inserted ? ` ${fmtNum(e.inserted)} ta savol yuklandi, qolganlari to‘xtatildi.` : ''), 'error'); }
+    } catch (e) {
+      const inserted = typeof e === 'object' && e !== null && 'inserted' in e ? Number(e.inserted) : 0;
+      notify(getErrorMessage(e) + (inserted ? ` ${fmtNum(inserted)} ta savol yuklandi, qolganlari to‘xtatildi.` : ''), 'error');
+    }
     setProgress(null); bump();
   };
-  const runExport = async (kind) => {
+  const runDirectImport = async () => {
+    const adminPin = sessionStorage.getItem('kimyo-admin-pin') || '';
+    if (!adminPin) {
+      notify('Admin PIN sessiyada topilmadi. Admin panelga qayta kiring.', 'error');
+      return;
+    }
+    const files = sourceFiles;
+    let completed = 0;
+    let questionCount = 0;
+    setProgress({ done: 0, total: files.length, label: 'AI orqali import qilinmoqda' });
+    try {
+      for (const file of files) {
+        setProgress({ done: completed, total: files.length, label: `${file.name} — AI import` });
+        const attached = await directImportFile(file, adminPin);
+        const requestBody = JSON.stringify({
+          prompt: `Yuklangan fayldagi barcha kimyo savollarini variantlari, to‘g‘ri javoblari va izohlari bilan bazaga qo‘sh. Hech bir savolni tashlab ketma.${markMs ? ' Barcha savollarni milliy sertifikat savoli deb belgilab is_national_certificate=true qil.' : ''}`,
+          adminPin,
+          file: attached
+        });
+        if (new TextEncoder().encode(requestBody).byteLength > 4 * 1024 * 1024) {
+          throw new Error(`${file.name}: fayl mazmuni server so‘rovi uchun juda katta. Faylni kichikroq qismlarga ajrating yoki oldindan ko‘rib import qiling.`);
+        }
+        const response = await fetch('/api/gemini', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: requestBody
+        });
+        const raw = await response.text();
+        let body: { reply?: string; error?: string };
+        try { body = JSON.parse(raw); } catch { throw new Error(`Server javobini o‘qib bo‘lmadi (${response.status}): ${raw.slice(0, 180)}`); }
+        if (!response.ok || !body.reply) throw new Error(body.error || `Server xatosi (${response.status}).`);
+        const imported = body.reply.match(/✅\s*(\d+)\s+ta savol bazaga qo‘shildi/i);
+        if (!imported) throw new Error(body.reply);
+        questionCount += Number(imported[1]);
+        completed++;
+      }
+      setSourceFiles([]);
+      setPreview(null);
+      notify(`${fmtNum(questionCount)} ta savol AI orqali bazaga qo‘shildi.`);
+      bump();
+    } catch (e) {
+      setSourceFiles(files.slice(completed));
+      if (completed) setPreview(null);
+      notify(`${completed ? `${completed} ta fayl import bo‘ldi. ` : ''}${getErrorMessage(e, 'Fayl import qilinmadi.')}`, 'error');
+      if (completed) bump();
+    }
+    setProgress(null);
+  };
+  const runExport = async (kind: 'csv' | 'xlsx') => {
     try {
       setProgress({ done: 0, total, label: 'Eksport qilinmoqda' });
       const all = await repo.exportAll((done, t) => setProgress({ done, total: t, label: 'Eksport qilinmoqda' }), total);
@@ -1825,26 +2000,48 @@ function ImportExport({ total, onReset, onClear }) {
   };
   return (
     <Card className="p-5 sm:p-6">
-      <h2 className="text-[20px] font-bold mb-4 flex items-center gap-2"><FileSpreadsheet size={20} className="text-cyan-600" /> CSV / Excel import va eksport</h2>
+      <h2 className="text-[20px] font-bold mb-4 flex items-center gap-2"><FileSpreadsheet size={20} className="text-cyan-600" /> Fayl importi va eksporti</h2>
       <div className="grid gap-4">
         <div onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={(e) => { e.preventDefault(); setDrag(false); readFile(e.dataTransfer.files[0]); }}
           className={cx('rounded-2xl border-2 border-dashed p-6 text-center transition', drag ? 'border-cyan-500 bg-cyan-50 dark:bg-cyan-950/30' : 'border-slate-300 dark:border-slate-700')}>
           <Upload className="mx-auto mb-2 text-cyan-600" size={30} />
-          <p className="font-semibold mb-1">CSV (nuqta-vergul «;» bilan, UTF-8) yoki Excel faylni shu yerga tashlang</p>
+          <p className="font-semibold mb-1">CSV, Excel, Word (.docx), PDF yoki ZIP faylni shu yerga tashlang</p>
           <p className="text-[14px] text-slate-500 mb-3">Minglab savollar {BATCH_SIZE} tadan bo‘lib yuklanadi</p>
-          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={(e) => readFile(e.target.files[0])} id="file-in" />
-          <Btn variant="cyan" onClick={() => fileRef.current.click()} disabled={busy}>{reading ? <Spinner /> : <FileSpreadsheet size={18} />} {reading ? 'O‘qilmoqda…' : 'Fayl tanlash'}</Btn>
+          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv,.txt,.docx,.pdf,.zip" className="hidden" onChange={(e) => readFile(e.currentTarget.files?.[0] ?? null)} id="file-in" />
+          <Btn variant="cyan" onClick={() => fileRef.current?.click()} disabled={busy}>{reading ? <Spinner /> : <FileSpreadsheet size={18} />} {reading ? 'O‘qilmoqda…' : 'Fayl tanlash'}</Btn>
         </div>
+        <label className="flex items-center gap-2 text-[14px] font-medium">
+          <input type="checkbox" className="w-4 h-4 accent-emerald-600" checked={markMs} onChange={(e) => setMarkMs(e.target.checked)} />
+          Import qilinayotgan savollarni Milliy Sertifikat (MS) savollari deb belgilash
+        </label>
         {progress && <ProgressBar {...progress} />}
         {preview && (
           <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
             <div className="font-semibold mb-2 break-all">{preview.name}</div>
+            {preview.note && <p className="text-amber-700 dark:text-amber-300 text-[14px] mb-3">{preview.note}</p>}
             <div className="flex flex-wrap gap-2 mb-3 text-[14px]">
               <span className="rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 px-3 py-1 font-semibold">Yaroqli: {fmtNum(preview.valid.length)}</span>
               <span className="rounded-full bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 px-3 py-1 font-semibold">Xatolik: {fmtNum(preview.errors.length)}</span>
               {preview.warnings > 0 && <span className="rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 px-3 py-1 font-semibold">Standart qiymat berildi: {fmtNum(preview.warnings)}</span>}
               {FORMATS.map((f) => { const n = preview.valid.filter((q) => q.format === f).length; return n ? <span key={f} className={cx('rounded-full px-3 py-1 font-semibold', FORMAT_COLOR[f])}>{FORMAT_SHORT[f]}: {fmtNum(n)}</span> : null; })}
             </div>
+            {preview.valid.length > 0 && (
+              <div className="max-h-64 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 mb-3 divide-y divide-slate-200 dark:divide-slate-700">
+                {preview.valid.slice(0, 100).map((question, index) => (
+                  <div key={`${index}-${question.savol}`} className="p-3 text-[13px]">
+                    <p className="font-semibold">{index + 1}. <ChemText className="" text={question.savol} /></p>
+                    <p className="text-slate-500 mt-1">
+                      {[[ 'A', question.a ], [ 'B', question.b ], [ 'C', question.c ], [ 'D', question.d ], [ 'E', question.e ], [ 'F', question.f ]]
+                        .filter(([, value]) => value)
+                        .map(([letter, value]) => `${letter}) ${value}`)
+                        .join(' · ')}
+                      {question.togri ? ` — Javob: ${question.togri}` : ''}
+                    </p>
+                  </div>
+                ))}
+                {preview.valid.length > 100 && <p className="p-3 text-slate-500">… va yana {preview.valid.length - 100} ta savol</p>}
+              </div>
+            )}
             {preview.errors.length > 0 && (
               <ul className="max-h-36 overflow-auto text-[14px] text-rose-700 dark:text-rose-300 mb-3 space-y-0.5">
                 {preview.errors.slice(0, 100).map((e, k) => <li key={k}>{e.row}-qator: {e.msg}</li>)}
@@ -1854,8 +2051,16 @@ function ImportExport({ total, onReset, onClear }) {
             <div className="flex flex-wrap gap-2">
               <Btn disabled={!preview.valid.length} onClick={() => runImport(false)}><Plus size={18} /> Bazaga qo‘shish</Btn>
               <Btn variant="outline" disabled={!preview.valid.length} onClick={() => runImport(true)}>Bazani almashtirish</Btn>
-              <Btn variant="ghost" onClick={() => setPreview(null)}>Bekor qilish</Btn>
+              <Btn variant="violet" disabled={!sourceFiles.length || busy} onClick={runDirectImport}><Wand2 size={18} /> AI orqali darhol import</Btn>
+              <Btn variant="ghost" onClick={() => { setPreview(null); setSourceFiles([]); }}>Bekor qilish</Btn>
             </div>
+            <p className="text-[13px] text-slate-500 mt-2">“Bazaga qo‘shish” — savollarni ko‘rib tasdiqlaydi. “AI orqali darhol import” — faylni AI tahlil qilib, savollarni darhol bazaga yozadi. Katta PDF fayllar uchun Supabase’dagi “ai-uploads” ombori sozlangan bo‘lishi kerak.</p>
+          </div>
+        )}
+        {sourceFiles.length > 0 && !preview && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-800 p-4">
+            <p className="text-sm mb-3">Qolgan fayllar: {sourceFiles.map((file) => file.name).join(', ')}</p>
+            <Btn variant="violet" disabled={busy} onClick={runDirectImport}><Wand2 size={18} /> Importni davom ettirish</Btn>
           </div>
         )}
         <div>

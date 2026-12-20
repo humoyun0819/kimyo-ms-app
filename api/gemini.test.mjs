@@ -211,6 +211,16 @@ test('an explicitly requested PDF import is passed to Gemini and adds extracted 
                     variant_c: 'O2',
                     variant_d: 'H2',
                     togri_javob: 'A'
+                  }, {
+                    savol: 'Ionlarni nomlari bilan moslashtiring.',
+                    savol_formati: 'moslashtirish',
+                    variant_a: 'Nitrat',
+                    variant_b: 'Sulfit',
+                    variant_c: 'Sulfat',
+                    variant_d: 'Fosfat',
+                    variant_e: 'Nitrit',
+                    variant_f: 'Karbonat',
+                    togri_javob: '1-C, 2-A, 3-D'
                   }]
                 }
               }
@@ -270,9 +280,11 @@ test('an explicitly requested PDF import is passed to Gemini and adds extracted 
   assert.ok(parts.some((part) => part.inlineData?.mimeType === 'image/png'));
   assert.match(geminiPayload.systemInstruction.parts[0].text, /bu aniq ruxsatdir/);
   assert.match(geminiPayload.systemInstruction.parts[0].text, /image_crop/);
-  assert.equal(insertedQuestions.length, 1);
+  assert.match(geminiPayload.systemInstruction.parts[0].text, /"1-B,2-D,3-C"/);
+  assert.equal(insertedQuestions.length, 2);
   assert.match(insertedQuestions[0].rasm_url, /^data:image\/jpeg;base64,/);
-  assert.match(res.body.reply, /1 ta savol bazaga qo‘shildi/);
+  assert.equal(insertedQuestions[1].togri_javob, '1-C,2-A,3-D');
+  assert.match(res.body.reply, /2 ta savol bazaga qo‘shildi/);
 });
 
 test('continues question imports in batches until all questions fit', async (t) => {
